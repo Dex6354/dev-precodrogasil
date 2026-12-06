@@ -115,15 +115,71 @@ def _primeiro(d, chaves):
     return None
 
 
+IMG_BASE = "https://product-data.raiadrogasil.io/images/"
+
+
+def _url_imagem(v):
+    """Converte vários formatos (URL, id numérico, 'id.webp', lista, dict) em URL de imagem."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return f"{IMG_BASE}{int(v)}.webp" if v >= 1000 else None
+    if isinstance(v, str):
+        v = v.strip()
+        if v.startswith(("http://", "https://", "//")):
+            return "https:" + v if v.startswith("//") else v
+        if v.startswith("/"):
+            return urljoin(BASE_URL, v)
+        if re.fullmatch(r"\d{4,}", v):
+            return f"{IMG_BASE}{v}.webp"
+        if re.fullmatch(r"[\w\-]+\.(webp|jpg|jpeg|png)", v, re.I):
+            return IMG_BASE + v
+        return None
+    if isinstance(v, list):
+        for x in v:
+            u = _url_imagem(x)
+            if u:
+                return u
+        return None
+    if isinstance(v, dict):
+        for k in ["url", "src", "large", "medium", "small", "thumbnail", "id", "name", "file"]:
+            if k in v:
+                u = _url_imagem(v[k])
+                if u:
+                    return u
+        for x in v.values():
+            u = _url_imagem(x)
+            if u:
+                return u
+    return None
+
+
+def _varrer_imagem(obj):
+    """Procura em qualquer lugar do produto um texto que aponte para as imagens da Raia Drogasil."""
+    if isinstance(obj, str):
+        return obj if "raiadrogasil.io/images" in obj else None
+    if isinstance(obj, dict):
+        for x in obj.values():
+            u = _varrer_imagem(x)
+            if u:
+                return u
+    if isinstance(obj, list):
+        for x in obj:
+            u = _varrer_imagem(x)
+            if u:
+                return u
+    return None
+
+
 def _extrair_imagem(d):
-    img = _primeiro(d, ["image", "imageUrl", "images", "thumbnail", "thumb", "img"])
-    if isinstance(img, list) and img:
-        img = img[0]
-    if isinstance(img, dict):
-        img = _primeiro(img, ["url", "src", "large", "medium", "small", "thumbnail"])
-    if isinstance(img, str) and img:
-        return urljoin(BASE_URL, img)
-    return DEFAULT_IMAGE_URL
+    chaves = [k for k in d if re.search(r"(image|img|thumb|foto|photo|picture|media)", str(k), re.I)]
+    chaves.sort(key=lambda k: (str(k).lower() not in ("image", "images", "imageurl", "image_url"), str(k)))
+    for k in chaves:
+        u = _url_imagem(d[k])
+        if u:
+            return u
+    u = _varrer_imagem(d)
+    return u or DEFAULT_IMAGE_URL
 
 
 def _normalizar_produto(d, exigir_link=True):
@@ -343,7 +399,7 @@ def render_item(p):
     st.markdown(f"""
         <div class='product-container'>
             <a href='{link}' target='_blank' class='product-image' style='text-decoration:none;'>
-                <img src='{img}' width='80' style='background-color: white; border-radius: 6px; display: block;'/>
+                <img src='{img}' width='80' loading='lazy' referrerpolicy='no-referrer' style='background-color: white; border-radius: 6px; display: block;'/>
             </a>
             <div class='product-info'>
                 <div style='margin-bottom: 4px;'><a href='{link}' target='_blank' style='text-decoration:none; color:inherit;'><b>{nome}</b></a></div>
@@ -411,7 +467,7 @@ ordem = st.radio(
     label_visibility="collapsed",
 )
 
-with st.expander("⚙️ Diagnóstico"):
+with st.expander("⚙️ Avançado"):
     indice_manual = st.text_input("Nome do índice Algolia (opcional)", "").strip()
 
 if termo:
