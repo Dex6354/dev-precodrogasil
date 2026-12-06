@@ -24,7 +24,7 @@ ALGOLIA_URL = f"https://{ALGOLIA_APP.lower()}-dsn.algolia.net/1/indexes/*/querie
 ALGOLIA_INDICES = ["drogasil-rd-product-index", "drogasil-rd-product-index_default"]
 HITS_POR_PAGINA = 48
 GQL_URL = BASE_URL + "/api/next/busca/graphql"
-SKUS_POR_CONSULTA = 48
+SKUS_POR_CONSULTA = 24
 # Consulta idêntica à que o próprio site envia (copiada do HAR); o servidor rejeita consultas diferentes ("Invalid request")
 GQL_QUERY = """query GetProductsBySkuList($skuList: [String!]!, $origin: String!, $hasVariants: Boolean!) {
   productsBySkuList(input: {skuList: $skuList, origin: $origin}) {
@@ -424,6 +424,8 @@ def buscar_algolia(termo, indice):
         for h in res["hits"]:
             if primeiro_hit is None:
                 primeiro_hit = h
+            if h.get("isActive") is False or (h.get("status") and h.get("status") != "AVAILABLE"):
+                continue
             p = _normalizar_produto(h, exigir_link=False)
             if p:
                 p["raw"] = {k: v for k, v in h.items()
@@ -504,22 +506,32 @@ def _ler_precos(lista, destino):
         }
 
 
+def _consulta_bisseccao(sessao, pagina, skus, precos, erros):
+    """Consulta o lote; se o servidor recusar, divide ao meio para isolar o SKU que causa o erro."""
+    lista, erro = _consulta_gql(sessao, pagina, skus)
+    if lista is not None:
+        _ler_precos(lista, precos)
+        return
+    if len(skus) == 1:
+        erros.append(f"sku {skus[0]}: {erro}")
+        return
+    meio = len(skus) // 2
+    _consulta_bisseccao(sessao, pagina, skus[:meio], precos, erros)
+    _consulta_bisseccao(sessao, pagina, skus[meio:], precos, erros)
+
+
 def buscar_precos_live(skus, termo="dipirona"):
     """Preço atual (livePrice) de cada SKU. Retorna (dict, info)."""
-    precos = {}
+    precos, erros = {}, []
     skus = list(skus)
     sessao, transporte, pagina, status_pagina = _nova_sessao(termo)
     info = {"variante": f"GetProductsBySkuList via {transporte} (página: {status_pagina})", "erro": None}
-    blocos = [skus[i:i + SKUS_POR_CONSULTA] for i in range(0, len(skus), SKUS_POR_CONSULTA)]
-    for bloco in blocos:
-        lista, erro = _consulta_gql(sessao, pagina, bloco)
-        if lista is not None:
-            _ler_precos(lista, precos)
-        elif erro:
-            info["erro"] = f"[{transporte}] {erro}"
-            break
-    if blocos and not precos and not info["erro"]:
-        info["erro"] = "A consulta não devolveu preços."
+    for i in range(0, len(skus), SKUS_POR_CONSULTA):
+        _consulta_bisseccao(sessao, pagina, skus[i:i + SKUS_POR_CONSULTA], precos, erros)
+    if skus and not precos:
+        info["erro"] = f"[{transporte}] " + (erros[0] if erros else "A consulta não devolveu preços.")
+    elif erros:
+        info["erro"] = f"{len(erros)} sku(s) sem preço ao vivo (ex.: {erros[0][:100]})"
     return precos, info
 
 
@@ -689,8 +701,8 @@ async function live(){
   render();
   const mapa={}; P.forEach(p=>mapa[p.id]=p);
   let ok=0, erro='';
-  for(let i=0;i<P.length;i+=48){
-    const lote=P.slice(i,i+48).map(p=>p.id);
+  for(let i=0;i<P.length;i+=12){
+    const lote=P.slice(i,i+12).map(p=>p.id);
     try{
       const r=await fetch(URL,{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({operationName:'GetProductsBySkuList',
@@ -813,7 +825,7 @@ if termo:
     else:
         produtos = sorted(produtos, key=lambda x: x["sort_val"])
 
-    erro_live = diag.get("live", {}).get("erro")
+    erro_live = diag.get("live", {}).get("erro") if not any(p.get("fonte") == "ao vivo" for p in produtos) else None
     if erro:
         st.error(erro)
     elif not produtos:
