@@ -1,326 +1,316 @@
-import streamlit as st
-import requests
-import unicodedata
 import re
-import json
-from html import escape
+import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote_plus, urljoin
-from bs4 import BeautifulSoup
-from concurrent.futures import ThreadPoolExecutor
 
-# --- CONFIGURAÇÕES E CONSTANTES ---
+import requests
+import streamlit as st
+import streamlit.components.v1 as components
+from bs4 import BeautifulSoup
+
 BASE_URL = "https://www.drogasil.com.br"
-URL_BUSCA = BASE_URL + "/search?w={termo}&p={pagina}"
-PAGINAS_MAXIMAS = 5
 DEFAULT_IMAGE_URL = "https://rawcdn.githack.com/gymbr/precosmercados/main/sem-imagem.png"
 FOOTER_HEIGHT = "56px"
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+DROGASIL_SESSION = requests.Session()
+HEADERS_DROGASIL = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
-    "Referer": BASE_URL + "/",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": f"{BASE_URL}/",
 }
 
-# --- FUNÇÕES UTILITÁRIAS ---
-def remover_acentos(texto):
+
+def remover_acentos(texto: str) -> str:
     if not texto:
         return ""
-    return ''.join(c for c in unicodedata.normalize('NFD', texto) if unicodedata.category(c) != 'Mn').lower()
+    return "".join(
+        c for c in unicodedata.normalize("NFD", texto)
+        if unicodedata.category(c) != "Mn"
+    ).lower()
 
 
-def gerar_formas_variantes(termo):
-    variantes = {termo}
-    if termo.endswith("s"):
-        variantes.add(termo[:-1])
-    else:
-        variantes.add(termo + "s")
-    return list(variantes)
-
-
-def para_float(valor):
-    """Converte número ou texto ('R$ 12,90') em float. Retorna None se não der."""
-    if valor is None or isinstance(valor, bool):
+def parse_preco_brl(texto: str):
+    if not texto:
         return None
-    if isinstance(valor, (int, float)):
-        return float(valor)
-    if isinstance(valor, str):
-        t = re.sub(r'[^\d,.\-]', '', valor)
-        if not t:
-            return None
-        if ',' in t:
-            t = t.replace('.', '').replace(',', '.')
-        try:
-            return float(t)
-        except ValueError:
-            return None
-    return None
-
-
-def moeda(v):
-    return f"R$ {v:.2f}".replace('.', ',')
-
-
-# --- CÁLCULO DE PREÇO UNITÁRIO (adaptado para farmácia) ---
-def calcular_preco_unitario(nome, preco):
-    """Retorna (valor_para_ordenar, texto) ou (None, None)."""
-    t = remover_acentos(nome)
-
-    # Contáveis: comprimidos, cápsulas, unidades, etc.
-    m = re.search(
-        r'(\d+)\s*(comprimidos?|comps?\b|capsulas?|caps\b|drageas?|saches?|unidades?|und?\b|tabletes?|'
-        r'ampolas?|pastilhas?|adesivos?|absorventes?|fraldas?|tiras?|lencos?|doses?|gomas?|sabonetes?)',
-        t)
-    if not m:
-        m = re.search(r'(?:c/|com)\s*(\d+)\b', t)
-    if m:
-        qtd = int(m.group(1))
-        if qtd > 1:
-            return preco / qtd, f"{moeda(preco / qtd)}/un".replace('R$ ', 'R$ ')
-
-    m = re.search(r'(\d+(?:[.,]\d+)?)\s*(kg|quilos?)\b', t)
-    if m:
-        v = float(m.group(1).replace(',', '.'))
-        if v > 0:
-            return preco / v, f"{moeda(preco / v)}/kg"
-    m = re.search(r'(\d+(?:[.,]\d+)?)\s*(g|gramas?)\b', t)
-    if m:
-        v = float(m.group(1).replace(',', '.')) / 1000
-        if v > 0:
-            return preco / v, f"{moeda(preco / v)}/kg"
-    m = re.search(r'(\d+(?:[.,]\d+)?)\s*(l|litros?)\b', t)
-    if m:
-        v = float(m.group(1).replace(',', '.'))
-        if v > 0:
-            return preco / v, f"{moeda(preco / v)}/L"
-    m = re.search(r'(\d+(?:[.,]\d+)?)\s*(ml|mililitros?)\b', t)
-    if m:
-        v = float(m.group(1).replace(',', '.')) / 1000
-        if v > 0:
-            return preco / v, f"{moeda(preco / v)}/L"
-    return None, None
-
-
-# --- EXTRAÇÃO DE PRODUTOS DA DROGASIL ---
-def _primeiro(d, chaves):
-    for k in chaves:
-        if k in d and d[k] not in (None, "", [], {}):
-            return d[k]
-    return None
-
-
-def _extrair_imagem(d):
-    img = _primeiro(d, ["image", "imageUrl", "images", "thumbnail", "thumb", "img"])
-    if isinstance(img, list) and img:
-        img = img[0]
-    if isinstance(img, dict):
-        img = _primeiro(img, ["url", "src", "large", "medium", "small", "thumbnail"])
-    if isinstance(img, str) and img:
-        return urljoin(BASE_URL, img)
-    return DEFAULT_IMAGE_URL
-
-
-def _normalizar_produto(d):
-    """Tenta transformar um dict qualquer do JSON da página em produto. Retorna None se não parecer um produto."""
-    nome = _primeiro(d, ["name", "productName", "title"])
-    if not isinstance(nome, str) or len(nome) < 3:
+    limpo = re.sub(r"[^\d,]", "", texto.strip())
+    if not limpo:
         return None
-
-    # preço atual
-    preco = None
-    for k in ["valueTo", "lowestPrice", "finalPrice", "salePrice", "specialPrice", "price"]:
-        v = d.get(k)
-        if isinstance(v, dict):
-            v = _primeiro(v, ["value", "final", "sale", "price"])
-        preco = para_float(v)
-        if preco and preco > 0:
-            break
-        preco = None
-    if preco is None:
-        # formato schema.org (ld+json)
-        ofertas = d.get("offers")
-        if isinstance(ofertas, list) and ofertas:
-            ofertas = ofertas[0]
-        if isinstance(ofertas, dict):
-            preco = para_float(_primeiro(ofertas, ["price", "lowPrice"]))
-    if not preco or preco <= 0:
-        return None
-
-    # preço antigo (promoção)
-    preco_antigo = None
-    for k in ["valueFrom", "oldPrice", "priceFrom", "listPrice", "regularPrice", "originalPrice"]:
-        v = d.get(k)
-        if isinstance(v, dict):
-            v = _primeiro(v, ["value", "original", "price"])
-        pv = para_float(v)
-        if pv and pv > preco:
-            preco_antigo = pv
-            break
-
-    # link
-    link = _primeiro(d, ["url", "link", "productUrl"])
-    url_key = d.get("urlKey") or d.get("url_key") or d.get("slug")
-    if not link and url_key:
-        link = f"/{url_key}" + ("" if str(url_key).endswith(".html") else ".html")
-    if not link:
-        return None
-    if isinstance(link, str):
-        link = urljoin(BASE_URL, link)
-    else:
-        return None
-
-    estoque = _primeiro(d, ["stock", "available", "inStock", "isAvailable", "in_stock"])
-    if estoque is False or estoque == 0:
-        return None
-
-    marca = _primeiro(d, ["brand", "brandName", "manufacturer"])
-    if isinstance(marca, dict):
-        marca = _primeiro(marca, ["name", "label"])
-
-    return {
-        "id": str(_primeiro(d, ["sku", "id", "productId"]) or link),
-        "nome": nome.strip(),
-        "marca": marca if isinstance(marca, str) else "",
-        "preco": preco,
-        "preco_antigo": preco_antigo,
-        "link": link,
-        "img": _extrair_imagem(d),
-    }
-
-
-def _varrer_json(obj, achados):
-    if isinstance(obj, dict):
-        p = _normalizar_produto(obj)
-        if p:
-            achados.append(p)
-        for v in obj.values():
-            if isinstance(v, (dict, list)):
-                _varrer_json(v, achados)
-    elif isinstance(obj, list):
-        for v in obj:
-            _varrer_json(v, achados)
-
-
-def _produtos_do_html(html):
-    soup = BeautifulSoup(html, "html.parser")
-    achados = []
-    for tag in soup.find_all("script"):
-        tipo = (tag.get("type") or "").lower()
-        if tag.get("id") == "__NEXT_DATA__" or "json" in tipo:
-            conteudo = tag.string or tag.get_text()
-            if not conteudo:
-                continue
-            try:
-                _varrer_json(json.loads(conteudo), achados)
-            except (ValueError, TypeError):
-                continue
-    return achados
-
-
-def buscar_pagina_drogasil(termo, pagina):
-    """Retorna (lista_de_produtos, mensagem_de_erro_ou_None)."""
-    url = URL_BUSCA.format(termo=quote_plus(termo), pagina=pagina)
+    if "," in limpo:
+        limpo = limpo.replace(".", "").replace(",", ".")
     try:
-        r = requests.get(url, headers=HEADERS, timeout=15)
-    except requests.RequestException as e:
-        return [], f"Falha de conexão com a Drogasil: {e.__class__.__name__}"
-    if r.status_code != 200:
-        return [], f"A Drogasil respondeu com status {r.status_code}."
-    return _produtos_do_html(r.text), None
+        val = float(limpo)
+        return val if val > 0 else None
+    except ValueError:
+        return None
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def buscar_drogasil(termo_usuario):
-    palavras_chave = remover_acentos(termo_usuario).split()
+def extrair_precos_do_bloco(texto_bloco: str):
+    """Extrai preço atual, preço antigo (se houver) e desconto (%) a partir de um bloco de texto."""
+    matches = re.findall(r"R\$\s*[\d\.]+,\d{2}", texto_bloco)
+    valores = [v for m in matches if (v := parse_preco_brl(m)) is not None]
+
+    if not valores:
+        return None, None, None
+
+    valores_unicos = sorted(set(valores))
+    if len(valores_unicos) >= 2:
+        preco_antigo = max(valores_unicos)
+        preco_final = min(valores_unicos)
+    else:
+        preco_antigo = None
+        preco_final = valores_unicos[0]
+
+    desconto = None
+    m_desc = re.search(r"(\d{1,2})\s*%\s*(?:OFF)?", texto_bloco, flags=re.IGNORECASE)
+    if m_desc:
+        desconto = int(m_desc.group(1))
+    elif preco_antigo and preco_antigo > preco_final:
+        desconto = round(100 * (preco_antigo - preco_final) / preco_antigo)
+
+    return preco_final, preco_antigo, desconto
+
+
+def calcular_preco_unitario_drogasil(nome: str, preco_final: float):
+    """Calcula preço unitário (por comprimido/unidade/ml/g) quando aplicável."""
+    if not preco_final or preco_final <= 0:
+        return ""
+
+    texto_norm = remover_acentos(nome)
+
+    m_qtd = re.search(
+        r"(\d+)\s*(comprimidos?|capsulas?|drageas?|adesivos?|flaconetes?|ampolas?|sach[eê]s?|unidades?|un)\b",
+        texto_norm,
+    )
+    if m_qtd:
+        qtd = int(m_qtd.group(1))
+        if qtd > 1:
+            return f"R$ {preco_final / qtd:.2f}/un".replace(".", ",")
+
+    m_vol = re.search(r"(\d+(?:[.,]\d+)?)\s*(ml|g)\b", texto_norm)
+    if m_vol:
+        vol = float(m_vol.group(1).replace(",", "."))
+        unid = m_vol.group(2)
+        if vol > 0:
+            if unid == "ml":
+                return f"R$ {preco_final / vol:.2f}/ml".replace(".", ",")
+            if unid == "g":
+                return f"R$ {preco_final / vol:.2f}/g".replace(".", ",")
+
+    return ""
+
+
+def buscar_pagina_drogasil(termo: str, pagina: int = 1):
+    q = quote_plus(termo)
+    urls = [
+        f"{BASE_URL}/search?w={q}&p={pagina}",
+        f"{BASE_URL}/search?w={q}" if pagina == 1 else "",
+    ]
+
+    for url in urls:
+        if not url:
+            continue
+        try:
+            resp = DROGASIL_SESSION.get(url, headers=HEADERS_DROGASIL, timeout=12)
+            if resp.status_code != 200:
+                continue
+
+            soup = BeautifulSoup(resp.text, "html.parser")
+            produtos = []
+            vistos_local = set()
+
+            # Candidatos de cards/containers de produto na página de busca da Drogasil
+            seletores = [
+                "[data-testid*='product']",
+                "[class*='ProductCard']",
+                "[class*='product-card']",
+                "article",
+                "li",
+            ]
+
+            candidatos = []
+            for sel in seletores:
+                candidatos.extend(soup.select(sel))
+
+            for card in candidatos:
+                texto_card = card.get_text(" ", strip=True)
+                if "R$" not in texto_card:
+                    continue
+
+                link_tag = card.find("a", href=True)
+                href = link_tag["href"].strip() if link_tag else ""
+                if not href or href.startswith("#") or href.startswith("javascript:"):
+                    continue
+
+                url_produto = urljoin(BASE_URL, href)
+                if "/search" in url_produto:
+                    continue
+
+                # Nome do produto
+                nome = ""
+                for tag_nome in card.find_all(["h1", "h2", "h3", "h4", "a", "span", "p"]):
+                    txt = tag_nome.get_text(" ", strip=True)
+                    if len(txt) >= 5 and "R$" not in txt and not re.fullmatch(r"\d+\s*%", txt):
+                        if tag_nome.name in ("h1", "h2", "h3", "h4") or len(txt) >= 12:
+                            nome = txt
+                            break
+
+                if not nome and link_tag:
+                    nome = (link_tag.get("title") or link_tag.get("aria-label") or "").strip()
+
+                if not nome:
+                    continue
+
+                preco_final, preco_antigo, desconto = extrair_precos_do_bloco(texto_card)
+                if preco_final is None:
+                    continue
+
+                chave = f"{remover_acentos(nome)}|{preco_final:.2f}"
+                if chave in vistos_local:
+                    continue
+                vistos_local.add(chave)
+
+                img_tag = card.find("img")
+                img_url = DEFAULT_IMAGE_URL
+                if img_tag:
+                    src = (
+                        img_tag.get("src")
+                        or img_tag.get("data-src")
+                        or img_tag.get("data-lazy-src")
+                        or ""
+                    ).strip()
+                    if src and not src.startswith("data:image"):
+                        img_url = urljoin(BASE_URL, src)
+
+                produtos.append({
+                    "id": chave,
+                    "nome": nome,
+                    "preco_final": preco_final,
+                    "preco_antigo": preco_antigo,
+                    "desconto": desconto,
+                    "calc_label": calcular_preco_unitario_drogasil(nome, preco_final),
+                    "img_url": img_url,
+                    "link": url_produto,
+                })
+
+            if produtos:
+                return produtos
+
+        except requests.RequestException:
+            continue
+
+    return []
+
+
+def buscar_drogasil(termo: str):
+    palavras_chave = [p for p in remover_acentos(termo).split() if p]
     if not palavras_chave:
-        return [], None
+        return []
 
-    termos = gerar_formas_variantes(remover_acentos(termo_usuario))
-    tarefas = [(t, p) for t in termos for p in range(1, PAGINAS_MAXIMAS + 1)]
+    raw_produtos = []
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(buscar_pagina_drogasil, termo, p) for p in range(1, 4)]
+        for fut in as_completed(futures):
+            raw_produtos.extend(fut.result())
 
-    brutos, erros = [], []
-    with ThreadPoolExecutor(max_workers=8) as exe:
-        for prods, erro in exe.map(lambda a: buscar_pagina_drogasil(*a), tarefas):
-            brutos.extend(prods)
-            if erro:
-                erros.append(erro)
+    vistos = set()
+    filtrados = []
 
-    vistos, finais = set(), []
-    for p in brutos:
-        if p["id"] in vistos:
-            continue
-        vistos.add(p["id"])
-        texto = remover_acentos(f"{p['nome']} {p['marca']}")
-        if not all(k in texto for k in palavras_chave):
-            continue
-        val, label = calcular_preco_unitario(p["nome"], p["preco"])
-        p["calc_label"] = label or ""
-        p["sort_val"] = val if val is not None else p["preco"]
-        finais.append(p)
+    for p in raw_produtos:
+        nome_norm = remover_acentos(p["nome"])
+        if all(k in nome_norm for k in palavras_chave):
+            if p["id"] not in vistos:
+                vistos.add(p["id"])
+                filtrados.append(p)
 
-    erro_final = None
-    if not finais and erros:
-        erro_final = erros[0]
-    return finais, erro_final
+    return sorted(filtrados, key=lambda x: x["preco_final"])
 
 
-# --- RENDERIZAÇÃO ---
-def render_item(p):
-    nome = escape(p["nome"])
-    if p["marca"] and remover_acentos(p["marca"]) not in remover_acentos(p["nome"]):
-        nome += f" <span class='info-cinza'>({escape(p['marca'])})</span>"
-
-    if p["preco_antigo"]:
-        desc = round(100 * (p["preco_antigo"] - p["preco"]) / p["preco_antigo"])
+def render_drogasil_item(p: dict):
+    preco_atual_str = f"R$ {p['preco_final']:.2f}".replace(".", ",")
+    if p.get("preco_antigo") and p["preco_antigo"] > p["preco_final"]:
+        preco_antigo_str = f"R$ {p['preco_antigo']:.2f}".replace(".", ",")
+        desc_html = (
+            f" <span style='color:#ff4d4d; font-weight:bold;'>({p['desconto']}% OFF)</span>"
+            if p.get("desconto")
+            else ""
+        )
         preco_html = (
-            f"<div><b>{moeda(p['preco'])}</b><br>"
-            f"<span style='color:red;font-weight:bold;'>({desc}% OFF)</span></div>"
-            f"<div><span style='color:gray; text-decoration: line-through;'>{moeda(p['preco_antigo'])}</span></div>"
+            f"<span style='font-weight:bold; font-size:1rem;'>{preco_atual_str}</span>{desc_html}<br>"
+            f"<span style='text-decoration:line-through; color:gray;'>{preco_antigo_str}</span>"
         )
     else:
-        preco_html = f"<div><b>{moeda(p['preco'])}</b></div>"
+        preco_html = f"<span style='font-weight:bold; font-size:1rem;'>{preco_atual_str}</span>"
 
-    extra = f"<div style='color:gray; font-size:0.75em;'>{p['calc_label']}</div>" if p["calc_label"] else ""
-    link = escape(p["link"], quote=True)
-    img = escape(p["img"], quote=True)
+    extra_html = (
+        f"<div style='margin-top:4px; font-size:0.85em; color:gray;'>{p['calc_label']}</div>"
+        if p.get("calc_label")
+        else ""
+    )
 
-    st.markdown(f"""
+    st.markdown(
+        f"""
         <div class='product-container'>
-            <a href='{link}' target='_blank' class='product-image' style='text-decoration:none;'>
-                <img src='{img}' width='80' style='background-color: white; border-radius: 6px; display: block;'/>
+            <a href='{p['link']}' target='_blank' class='product-image' style='text-decoration:none;'>
+                <img src='{p['img_url']}' width='80'
+                     style='background-color:white; border-radius:6px; display:block; padding:2px;'
+                     onerror="this.onerror=null;this.src='{DEFAULT_IMAGE_URL}';"/>
             </a>
             <div class='product-info'>
-                <div style='margin-bottom: 4px;'><a href='{link}' target='_blank' style='text-decoration:none; color:inherit;'><b>{nome}</b></a></div>
-                <div style='font-size:0.85em;'>{preco_html}</div>
-                <div style='font-size:0.85em;'>{extra}</div>
+                <div style='margin-bottom:4px;'>
+                    <a href='{p['link']}' target='_blank' style='text-decoration:none; color:inherit;'>
+                        <b>{p['nome']}</b>
+                    </a>
+                </div>
+                <div>{preco_html}</div>
+                {extra_html}
             </div>
         </div>
         <hr class='product-separator' />
-    """, unsafe_allow_html=True)
+        """,
+        unsafe_allow_html=True,
+    )
 
 
-def render_lista(produtos):
-    st.markdown(f"<small>🔎 {len(produtos)} produto(s) encontrado(s).</small>", unsafe_allow_html=True)
+def render_lista(produtos: list):
+    if not produtos:
+        st.warning(
+            "Nenhum produto encontrado na Drogasil para esta busca "
+            "(ou o site bloqueou a requisição direta no servidor)."
+        )
+        return
+
+    st.markdown(f"<small>🔎 {len(produtos)} produto(s) encontrado(s) na Drogasil.</small>", unsafe_allow_html=True)
     for p in produtos:
-        render_item(p)
-    st.markdown(f"""
+        render_drogasil_item(p)
+
+    st.markdown(
+        f"""
         <div style="height:{FOOTER_HEIGHT}; display:flex; align-items:center; justify-content:center;
                     border-top:1px solid #333; margin-top:6px; color:gray; font-size:0.7rem;">
-            💊 Preços Drogasil
+            💊 Preços Drogasil &nbsp;·&nbsp; drogasil.com.br
         </div>
-    """, unsafe_allow_html=True)
+        """,
+        unsafe_allow_html=True,
+    )
 
 
-# --- INTERFACE STREAMLIT ---
 st.set_page_config(page_title="Preços Drogasil", page_icon="💊", layout="wide")
 
-st.markdown("""
+st.markdown(
+    """
     <style>
         .block-container {
             padding-top: 0.3rem !important;
             padding-bottom: 0 !important;
             padding-left: 0.75rem !important;
             padding-right: 0.75rem !important;
+            overflow: hidden;
         }
         footer { visibility: hidden; }
         #MainMenu { visibility: hidden; }
@@ -333,9 +323,11 @@ st.markdown("""
         .product-image { min-width: 80px; max-width: 80px; flex-shrink: 0; }
         .product-info { flex: 1 1 auto; min-width: 0; word-break: break-word; overflow-wrap: break-word; }
         hr.product-separator { border: none; border-top: 1px solid #eee; margin: 10px 0; }
-        .info-cinza { color: gray; font-size: 0.8rem; }
 
-        /* Barra de pesquisa fixa no topo */
+        section[data-testid="stMain"] {
+            overflow: hidden !important;
+            height: 100vh !important;
+        }
         [data-testid="stTextInputRootElement"] {
             position: sticky;
             top: 0;
@@ -343,30 +335,47 @@ st.markdown("""
             background: var(--background-color, #0e1117);
             padding-bottom: 4px;
         }
+        .results-scroll {
+            overflow-y: auto !important;
+            -webkit-overflow-scrolling: touch;
+            max-height: calc(100vh - 95px) !important;
+            padding: 6px 4px 12px 4px;
+            scrollbar-width: thin;
+            scrollbar-color: gray transparent;
+        }
+        .results-scroll::-webkit-scrollbar { width: 6px; background: transparent; }
+        .results-scroll::-webkit-scrollbar-track { background: transparent; }
+        .results-scroll::-webkit-scrollbar-thumb { background-color: gray; border-radius: 3px; }
+        .results-scroll::-webkit-scrollbar-thumb:hover { background-color: #aaa; }
     </style>
-""", unsafe_allow_html=True)
+    """,
+    unsafe_allow_html=True,
+)
 
 st.markdown("<h6>💊 Preços Drogasil</h6>", unsafe_allow_html=True)
 termo = st.text_input("🔎 Digite o nome do produto:", "Dipirona").strip()
-ordem = st.radio(
-    "Ordenar por:",
-    ["Menor preço unitário", "Menor preço total"],
-    horizontal=True,
-    label_visibility="collapsed",
-)
 
 if termo:
-    with st.spinner("🔍 Buscando na Drogasil..."):
-        produtos, erro = buscar_drogasil(termo)
+    with st.spinner("🔍 Buscando preços na Drogasil..."):
+        produtos_drogasil = buscar_drogasil(termo)
 
-    if ordem == "Menor preço total":
-        produtos = sorted(produtos, key=lambda x: x["preco"])
-    else:
-        produtos = sorted(produtos, key=lambda x: x["sort_val"])
+    st.markdown("<div class='results-scroll' id='drogasil-results'>", unsafe_allow_html=True)
+    render_lista(produtos_drogasil)
+    st.markdown("</div>", unsafe_allow_html=True)
 
-    if erro:
-        st.error(erro)
-    elif not produtos:
-        st.warning("Nenhum produto encontrado.")
-    else:
-        render_lista(produtos)
+    components.html(
+        f"""
+        <script>
+            /* {termo} | {time.time()} */
+            function scrollToTop() {{
+                const box = window.parent.document.getElementById('drogasil-results');
+                if (box) box.scrollTop = 0;
+            }}
+            scrollToTop();
+            setTimeout(scrollToTop, 150);
+            setTimeout(scrollToTop, 400);
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
