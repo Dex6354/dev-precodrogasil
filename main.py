@@ -553,6 +553,91 @@ def render_lista(produtos):
     """, unsafe_allow_html=True)
 
 
+def render_cliente(produtos, ordem):
+    """Lista de produtos desenhada no navegador, com preço ao vivo buscado pelo próprio celular."""
+    dados = []
+    for p in produtos:
+        v, label = calcular_preco_unitario(p["nome"], 1.0)  # preço 1,00 => 1/quantidade
+        q = (1.0 / v) if v else None
+        suf = label.split("/")[-1] if label else ""
+        marca = p["marca"] if (p["marca"] and remover_acentos(p["marca"]) not in remover_acentos(p["nome"])) else ""
+        dados.append({"id": p["id"], "nome": p["nome"], "marca": marca, "preco": p["preco"],
+                      "link": p["link"], "img": p["img"], "q": q, "suf": suf,
+                      "de": None, "pix": None, "qtd": None, "vivo": False})
+    modelo = r"""
+<style>
+ body{margin:0;font-family:sans-serif;font-size:13px;color:#fafafa;background:transparent}
+ .st{padding:6px 2px;color:#aaa;font-size:12px}
+ .it{display:flex;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid #333}
+ .it img{width:80px;height:80px;object-fit:contain;background:#fff;border-radius:6px;flex:none}
+ .nm{font-weight:bold;color:inherit;text-decoration:none}
+ .pr{font-weight:bold;font-size:15px;margin-top:4px}
+ .old{color:gray;text-decoration:line-through}
+ .off{color:#ff4b4b;font-weight:bold}
+ .g{color:gray;font-size:11px;margin-top:2px}
+ .w{color:#c90;font-size:11px;margin-top:2px}
+</style>
+<div id="s" class="st">⏳ Buscando os preços atuais...</div>
+<div id="l"></div>
+<script>
+const P=__DATA__, ORDEM=__ORDEM__, URL=__URL__, QUERY=__QUERY__;
+const fmt=v=>'R$ '+v.toFixed(2).replace('.',',');
+const esc=t=>String(t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function render(){
+  const arr=P.filter(p=>p.qtd!==0);
+  arr.forEach(p=>{p.sv=(ORDEM==='total'||!p.q)?p.preco:p.preco/p.q;});
+  arr.sort((a,b)=>a.sv-b.sv);
+  document.getElementById('l').innerHTML=arr.map(p=>{
+    let preco='<div class="pr">'+fmt(p.preco)+'</div>';
+    if(p.de&&p.de>p.preco){
+      const d=Math.round(100*(p.de-p.preco)/p.de);
+      preco+='<div><span class="off">('+d+'% OFF)</span></div><div class="old">'+fmt(p.de)+'</div>';
+    }
+    let extra='';
+    if(p.q) extra+='<div class="g">'+fmt(p.preco/p.q)+'/'+esc(p.suf)+'</div>';
+    if(p.pix&&p.pix<p.preco) extra+='<div class="g">Pix: '+fmt(p.pix)+'</div>';
+    if(!p.vivo) extra+='<div class="w">⚠️ preço de referência</div>';
+    const m=p.marca?' <span class="g">('+esc(p.marca)+')</span>':'';
+    return '<div class="it"><a href="'+esc(p.link)+'" target="_blank"><img loading="lazy" referrerpolicy="no-referrer" src="'+esc(p.img)+'"></a>'+
+      '<div><a class="nm" href="'+esc(p.link)+'" target="_blank">'+esc(p.nome)+'</a>'+m+preco+extra+'</div></div>';
+  }).join('');
+}
+async function live(){
+  render();
+  const mapa={}; P.forEach(p=>mapa[p.id]=p);
+  let ok=0, erro='';
+  for(let i=0;i<P.length;i+=48){
+    const lote=P.slice(i,i+48).map(p=>p.id);
+    try{
+      const r=await fetch(URL,{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({operationName:'GetProductsBySkuList',
+          variables:{skuList:lote,origin:'search',hasVariants:false},query:QUERY})});
+      if(!r.ok) throw new Error('status '+r.status);
+      const j=await r.json();
+      const lista=(j.data||{}).productsBySkuList;
+      if(!lista) throw new Error(((j.errors||[])[0]||{}).message||'sem dados');
+      lista.forEach(it=>{
+        const p=mapa[String(it.sku)]; const c=it.liveComposition||{}; const lp=c.livePrice||{};
+        if(p&&lp.valueTo){p.preco=lp.valueTo;p.de=lp.valueFrom;p.vivo=true;ok++;
+          p.pix=lp.pixPrice?lp.pixPrice.value:null;p.qtd=(c.liveStock||{}).qty;}
+      });
+    }catch(e){erro=e.message||String(e);}
+  }
+  render();
+  document.getElementById('s').textContent = ok
+    ? '✅ Preços atuais carregados ('+ok+' de '+P.length+').'
+    : '⚠️ Não consegui os preços atuais: '+erro;
+}
+live();
+</script>
+"""
+    html = (modelo.replace("__DATA__", json.dumps(dados, ensure_ascii=False).replace("</", "<\\/"))
+            .replace("__ORDEM__", json.dumps("total" if ordem == "Menor preço total" else "unit"))
+            .replace("__URL__", json.dumps(GQL_URL))
+            .replace("__QUERY__", json.dumps(GQL_QUERY)))
+    components.html(html, height=720, scrolling=True)
+
+
 # --- INTERFACE STREAMLIT ---
 st.set_page_config(page_title="Preços Drogasil", page_icon="💊", layout="wide")
 
@@ -645,12 +730,13 @@ if termo:
     else:
         produtos = sorted(produtos, key=lambda x: x["sort_val"])
 
-    if diag.get("live", {}).get("erro") and produtos:
-        st.warning("Não consegui o preço atual da Drogasil; mostrando o preço de referência (pode estar diferente do site).")
-        st.code(diag["live"]["erro"], language=None)
+    erro_live = diag.get("live", {}).get("erro")
     if erro:
         st.error(erro)
     elif not produtos:
         st.warning("Nenhum produto encontrado.")
+    elif erro_live:
+        st.caption(f"🔎 {len(produtos)} produto(s). O servidor não conseguiu os preços ({erro_live[:120]}); buscando pelo seu navegador...")
+        render_cliente(produtos, ordem)
     else:
         render_lista(produtos)
