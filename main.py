@@ -182,6 +182,27 @@ def _extrair_imagem(d):
     return u or DEFAULT_IMAGE_URL
 
 
+def _campos_preco(obj, prefixo="", nivel=0, saida=None):
+    """Lista campos com cara de preço/desconto (caminho -> valor) para diagnóstico."""
+    if saida is None:
+        saida = {}
+    if nivel > 4:
+        return saida
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).startswith("_highlight") or str(k).startswith("_snippet"):
+                continue
+            caminho = f"{prefixo}.{k}" if prefixo else str(k)
+            if isinstance(v, (dict, list)):
+                _campos_preco(v, caminho, nivel + 1, saida)
+            elif re.search(r"(price|preco|valor|value|discount|desconto|pix|benef|promo|from|to)", str(k), re.I):
+                saida[caminho] = v
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj[:5]):
+            _campos_preco(v, f"{prefixo}[{i}]", nivel + 1, saida)
+    return saida
+
+
 def _normalizar_produto(d, exigir_link=True):
     """Tenta transformar um dict qualquer do JSON da página em produto. Retorna None se não parecer um produto."""
     nome = _primeiro(d, ["name", "productName", "title"])
@@ -250,6 +271,7 @@ def _normalizar_produto(d, exigir_link=True):
         "preco_antigo": preco_antigo,
         "link": link,
         "img": _extrair_imagem(d),
+        "campos_preco": _campos_preco(d),
     }
 
 
@@ -476,6 +498,14 @@ if termo:
 
     with st.expander("🔧 Detalhes da busca"):
         st.caption(f"Índice usado: {diag.get('indice_usado')}")
+        sku_insp = st.text_input("SKU para ver os campos de preço", "110532").strip()
+        for p in produtos:
+            if p["id"] == sku_insp:
+                st.caption(f"{p['nome']} — preço usado: {moeda(p['preco'])}")
+                st.json(p.get("campos_preco", {}))
+                break
+        else:
+            st.caption("SKU não está nos resultados desta busca.")
         if diag.get("primeiro_hit"):
             st.json(diag["primeiro_hit"])
 
