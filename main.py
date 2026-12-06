@@ -19,6 +19,15 @@ ALGOLIA_URL = f"https://{ALGOLIA_APP.lower()}-dsn.algolia.net/1/indexes/*/querie
 # Nome do índice de produtos (confirme em Payload > View source; pode ser trocado na tela)
 ALGOLIA_INDICES = ["drogasil-rd-product-index", "drogasil-rd-product-index_default"]
 HITS_POR_PAGINA = 48
+GQL_URL = BASE_URL + "/api/next/busca/graphql"
+SKUS_POR_CONSULTA = 24
+# Formas possíveis do argumento de productsBySkuList (o servidor diz qual é a certa em caso de erro)
+GQL_VARIANTES = [
+    ("productsInput", lambda skus: "productsInput: [" + ", ".join(f'{{sku: "{x}"}}' for x in skus) + "]"),
+    ("skuList", lambda skus: "skuList: [" + ", ".join(f'"{x}"' for x in skus) + "]"),
+    ("skus", lambda skus: "skus: [" + ", ".join(f'"{x}"' for x in skus) + "]"),
+    ("products", lambda skus: "products: [" + ", ".join(f'{{sku: "{x}", quantity: 1}}' for x in skus) + "]"),
+]
 DEFAULT_IMAGE_URL = "https://rawcdn.githack.com/gymbr/precosmercados/main/sem-imagem.png"
 FOOTER_HEIGHT = "56px"
 
@@ -355,6 +364,83 @@ def buscar_algolia(termo, indice):
     return produtos, primeiro_hit, None
 
 
+def _consulta_gql(argumento, skus):
+    """Retorna (lista_de_produtos | None, erro)."""
+    consulta = (
+        "query { productsBySkuList(" + argumento(skus) + ") { sku name "
+        "liveComposition { livePrice { discountPercentage valueFrom valueTo pixPrice type } "
+        "liveStock { qty } } } }"
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Origin": BASE_URL,
+        "Referer": BASE_URL + "/",
+        "User-Agent": HEADERS["User-Agent"],
+        "Accept-Language": HEADERS["Accept-Language"],
+    }
+    try:
+        r = requests.post(GQL_URL, headers=headers, data=json.dumps({"query": consulta}), timeout=20)
+    except requests.RequestException as e:
+        return None, f"conexão: {e.__class__.__name__}"
+    if r.status_code != 200:
+        return None, f"status {r.status_code}: {r.text[:150]}"
+    try:
+        j = r.json()
+    except ValueError:
+        return None, "resposta não é JSON"
+    lista = (j.get("data") or {}).get("productsBySkuList")
+    if lista is None:
+        erros = j.get("errors") or []
+        return None, (erros[0].get("message") if erros and isinstance(erros[0], dict) else str(j)[:200])
+    return lista, None
+
+
+def _ler_precos(lista, destino):
+    for it in lista:
+        if not isinstance(it, dict) or not it.get("sku"):
+            continue
+        comp = it.get("liveComposition") or {}
+        lp = comp.get("livePrice") or {}
+        estoque = comp.get("liveStock") or {}
+        destino[str(it["sku"])] = {
+            "valor_por": para_float(lp.get("valueTo")),
+            "valor_de": para_float(lp.get("valueFrom")),
+            "pix": para_float(lp.get("pixPrice")),
+            "qtd": estoque.get("qty"),
+        }
+
+
+def buscar_precos_live(skus):
+    """Preço atual (livePrice) de cada SKU. Retorna (dict, info)."""
+    info, precos = {"variante": None, "erro": None}, {}
+    skus = list(skus)
+    blocos = [skus[i:i + SKUS_POR_CONSULTA] for i in range(0, len(skus), SKUS_POR_CONSULTA)]
+    if not blocos:
+        return precos, info
+
+    erros, escolhida = [], None
+    for nome, arg in GQL_VARIANTES:
+        lista, erro = _consulta_gql(arg, blocos[0])
+        if lista is not None:
+            escolhida = arg
+            info["variante"] = nome
+            _ler_precos(lista, precos)
+            break
+        erros.append(f"{nome}: {erro}")
+    if escolhida is None:
+        info["erro"] = " | ".join(erros)
+        return precos, info
+
+    with ThreadPoolExecutor(max_workers=6) as exe:
+        for lista, erro in exe.map(lambda b: _consulta_gql(escolhida, b), blocos[1:]):
+            if lista is not None:
+                _ler_precos(lista, precos)
+            elif erro:
+                info["erro"] = erro
+    return precos, info
+
+
 @st.cache_data(ttl=600, show_spinner=False)
 def buscar_drogasil(termo_usuario, indice_algolia=""):
     """Retorna (produtos, erro, diagnostico)."""
@@ -384,14 +470,30 @@ def buscar_drogasil(termo_usuario, indice_algolia=""):
                     erros.append(erro)
                     break
 
-    vistos, finais = set(), []
+    vistos, candidatos = set(), []
     for p in brutos:
         if p["id"] in vistos:
             continue
         vistos.add(p["id"])
         texto = remover_acentos(f"{p['nome']} {p['marca']}")
-        if not all(k in texto for k in palavras_chave):
-            continue
+        if all(k in texto for k in palavras_chave):
+            candidatos.append(p)
+
+    # Preço real (ao vivo). O preço do Algolia é só uma referência e pode estar errado.
+    precos, info_live = buscar_precos_live([p["id"] for p in candidatos])
+    diag["live"] = info_live
+
+    finais = []
+    for p in candidatos:
+        live = precos.get(p["id"])
+        p["fonte"] = "referencia"
+        if live and live["valor_por"]:
+            if live["qtd"] == 0:
+                continue  # sem estoque
+            p["preco"] = live["valor_por"]
+            p["preco_antigo"] = live["valor_de"] if (live["valor_de"] and live["valor_de"] > live["valor_por"]) else None
+            p["pix"] = live["pix"]
+            p["fonte"] = "ao vivo"
         val, label = calcular_preco_unitario(p["nome"], p["preco"])
         p["calc_label"] = label or ""
         p["sort_val"] = val if val is not None else p["preco"]
@@ -418,6 +520,10 @@ def render_item(p):
         preco_html = f"<div><b>{moeda(p['preco'])}</b></div>"
 
     extra = f"<div style='color:gray; font-size:0.75em;'>{p['calc_label']}</div>" if p["calc_label"] else ""
+    if p.get("pix") and p["pix"] < p["preco"]:
+        extra += f"<div style='color:gray; font-size:0.75em;'>Pix: {moeda(p['pix'])}</div>"
+    if p.get("fonte") == "referencia":
+        extra += "<div style='color:#c90; font-size:0.7em;'>⚠️ preço de referência</div>"
     link = escape(p["link"], quote=True)
     img = escape(p["img"], quote=True)
 
@@ -501,6 +607,8 @@ if termo:
 
     with st.expander("🔧 Detalhes da busca"):
         st.caption(f"Índice usado: {diag.get('indice_usado')}")
+        live = diag.get("live", {})
+        st.caption(f"Preço ao vivo: formato '{live.get('variante')}' | erro: {live.get('erro')}")
         sku_insp = st.text_input("SKU para inspecionar", "110532").strip()
         for p in produtos:
             if p["id"] == sku_insp:
@@ -538,6 +646,8 @@ if termo:
     else:
         produtos = sorted(produtos, key=lambda x: x["sort_val"])
 
+    if diag.get("live", {}).get("erro") and produtos:
+        st.warning("Não consegui o preço atual da Drogasil; mostrando o preço de referência (pode estar diferente do site). Veja 🔧 Detalhes da busca.")
     if erro:
         st.error(erro)
     elif not produtos:
