@@ -637,7 +637,7 @@ def render_item(p):
 
 
 def render_lista(produtos):
-    st.markdown(f"<small>🔎 {len(produtos)} produto(s) encontrado(s).</small>", unsafe_allow_html=True)
+    st.markdown(f"<small>{len(produtos)} itens</small>", unsafe_allow_html=True)
     for p in produtos:
         render_item(p)
     st.markdown(f"""
@@ -720,7 +720,7 @@ async function live(){
   }
   render();
   document.getElementById('s').textContent = ok
-    ? '✅ Preços atuais carregados ('+ok+' de '+P.length+').'
+    ? P.filter(p=>p.qtd!==0).length+' itens'
     : '⚠️ Não consegui os preços atuais: '+erro;
 }
 live();
