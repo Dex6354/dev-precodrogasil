@@ -770,55 +770,12 @@ st.markdown("""
 
 st.markdown("<h6>💊 Preços Drogasil</h6>", unsafe_allow_html=True)
 termo = st.text_input("🔎 Digite o nome do produto:", "Dipirona").strip()
-ordem = st.radio(
-    "Ordenar por:",
-    ["Menor preço unitário", "Menor preço total"],
-    horizontal=True,
-    label_visibility="collapsed",
-)
-
-with st.expander("⚙️ Avançado"):
-    indice_manual = st.text_input("Nome do índice Algolia (opcional)", "").strip()
+ordem = "Menor preço unitário"
+indice_manual = ""
 
 if termo:
     with st.spinner("🔍 Buscando na Drogasil..."):
         produtos, erro, diag = buscar_drogasil(termo, indice_manual)
-
-    with st.expander("🔧 Detalhes da busca"):
-        st.caption(f"Índice usado: {diag.get('indice_usado')}")
-        live = diag.get("live", {})
-        st.caption(f"Preço ao vivo: formato '{live.get('variante')}' | erro: {live.get('erro')}")
-        sku_insp = st.text_input("SKU para inspecionar", "110532").strip()
-        for p in produtos:
-            if p["id"] == sku_insp:
-                st.caption(f"{p['nome']} — preço usado: {moeda(p['preco'])}")
-                texto_json = json.dumps(p.get("raw", {}), ensure_ascii=False, indent=2)
-                js_texto = json.dumps(texto_json).replace("</", "<\\/")
-                components.html(f"""
-                    <button id="b" style="width:100%;padding:12px;font-size:16px;border:0;border-radius:8px;
-                        background:#b71c2c;color:#fff;font-weight:bold;">📋 Copiar todo o JSON</button>
-                    <div id="m" style="font-family:sans-serif;font-size:14px;color:#888;margin-top:6px;"></div>
-                    <script>
-                        const txt = {js_texto};
-                        const b = document.getElementById('b'), m = document.getElementById('m');
-                        b.onclick = async () => {{
-                            try {{
-                                await navigator.clipboard.writeText(txt);
-                            }} catch (e) {{
-                                const ta = document.createElement('textarea');
-                                ta.value = txt; document.body.appendChild(ta);
-                                ta.select(); document.execCommand('copy'); ta.remove();
-                            }}
-                            m.textContent = '✅ Copiado! Agora cole no chat.';
-                        }};
-                    </script>
-                """, height=80)
-                st.download_button("⬇️ Baixar como arquivo .json", texto_json,
-                                   file_name=f"drogasil_{sku_insp}.json", mime="application/json")
-                st.json(p.get("raw", {}), expanded=False)
-                break
-        else:
-            st.caption("SKU não está nos resultados desta busca.")
 
     if ordem == "Menor preço total":
         produtos = sorted(produtos, key=lambda x: x["preco"])
@@ -831,7 +788,6 @@ if termo:
     elif not produtos:
         st.warning("Nenhum produto encontrado.")
     elif erro_live:
-        st.caption(f"🔎 {len(produtos)} produto(s). O servidor não conseguiu os preços ({erro_live[:120]}); buscando pelo seu navegador...")
         render_cliente(produtos, ordem)
     else:
         render_lista(produtos)
