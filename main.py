@@ -658,7 +658,8 @@ def render_cliente(produtos, ordem):
         marca = p["marca"] if (p["marca"] and remover_acentos(p["marca"]) not in remover_acentos(p["nome"])) else ""
         dados.append({"id": p["id"], "nome": p["nome"], "marca": marca, "preco": p["preco"],
                       "link": p["link"], "img": p["img"], "q": q, "suf": suf,
-                      "de": None, "pix": None, "qtd": None, "vivo": False})
+                      "de": p.get("preco_antigo"), "pix": p.get("pix"), "qtd": None,
+                      "vivo": p.get("fonte") == "ao vivo"})
     modelo = r"""
 <style>
  body{margin:0;font-family:sans-serif;font-size:13px;color:#fafafa;background:transparent}
@@ -699,6 +700,7 @@ function render(){
 }
 async function live(){
   render();
+  if(P.every(p=>p.vivo)){document.getElementById('s').textContent=P.length+' itens';return;}
   const mapa={}; P.forEach(p=>mapa[p.id]=p);
   let ok=0, erro='';
   for(let i=0;i<P.length;i+=12){
@@ -782,12 +784,9 @@ if termo:
     else:
         produtos = sorted(produtos, key=lambda x: x["sort_val"])
 
-    erro_live = diag.get("live", {}).get("erro") if not any(p.get("fonte") == "ao vivo" for p in produtos) else None
     if erro:
         st.error(erro)
     elif not produtos:
         st.warning("Nenhum produto encontrado.")
-    elif erro_live:
-        render_cliente(produtos, ordem)
     else:
-        render_lista(produtos)
+        render_cliente(produtos, ordem)
