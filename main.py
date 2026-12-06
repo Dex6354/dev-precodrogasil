@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import requests
 import unicodedata
 import re
@@ -347,6 +348,8 @@ def buscar_algolia(termo, indice):
                 primeiro_hit = h
             p = _normalizar_produto(h, exigir_link=False)
             if p:
+                p["raw"] = {k: v for k, v in h.items()
+                            if k not in ("description", "productDescription", "_highlightResult")}
                 produtos.append(p)
         pagina += 1
     return produtos, primeiro_hit, None
@@ -498,16 +501,37 @@ if termo:
 
     with st.expander("🔧 Detalhes da busca"):
         st.caption(f"Índice usado: {diag.get('indice_usado')}")
-        sku_insp = st.text_input("SKU para ver os campos de preço", "110532").strip()
+        sku_insp = st.text_input("SKU para inspecionar", "110532").strip()
         for p in produtos:
             if p["id"] == sku_insp:
                 st.caption(f"{p['nome']} — preço usado: {moeda(p['preco'])}")
-                st.json(p.get("campos_preco", {}))
+                texto_json = json.dumps(p.get("raw", {}), ensure_ascii=False, indent=2)
+                js_texto = json.dumps(texto_json).replace("</", "<\\/")
+                components.html(f"""
+                    <button id="b" style="width:100%;padding:12px;font-size:16px;border:0;border-radius:8px;
+                        background:#b71c2c;color:#fff;font-weight:bold;">📋 Copiar todo o JSON</button>
+                    <div id="m" style="font-family:sans-serif;font-size:14px;color:#888;margin-top:6px;"></div>
+                    <script>
+                        const txt = {js_texto};
+                        const b = document.getElementById('b'), m = document.getElementById('m');
+                        b.onclick = async () => {{
+                            try {{
+                                await navigator.clipboard.writeText(txt);
+                            }} catch (e) {{
+                                const ta = document.createElement('textarea');
+                                ta.value = txt; document.body.appendChild(ta);
+                                ta.select(); document.execCommand('copy'); ta.remove();
+                            }}
+                            m.textContent = '✅ Copiado! Agora cole no chat.';
+                        }};
+                    </script>
+                """, height=80)
+                st.download_button("⬇️ Baixar como arquivo .json", texto_json,
+                                   file_name=f"drogasil_{sku_insp}.json", mime="application/json")
+                st.json(p.get("raw", {}), expanded=False)
                 break
         else:
             st.caption("SKU não está nos resultados desta busca.")
-        if diag.get("primeiro_hit"):
-            st.json(diag["primeiro_hit"])
 
     if ordem == "Menor preço total":
         produtos = sorted(produtos, key=lambda x: x["preco"])
