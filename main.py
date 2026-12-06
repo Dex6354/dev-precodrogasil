@@ -647,7 +647,8 @@ if termo:
         produtos = sorted(produtos, key=lambda x: x["sort_val"])
 
     if diag.get("live", {}).get("erro") and produtos:
-        st.warning("Não consegui o preço atual da Drogasil; mostrando o preço de referência (pode estar diferente do site). Veja 🔧 Detalhes da busca.")
+        st.warning("Não consegui o preço atual da Drogasil; mostrando o preço de referência (pode estar diferente do site).")
+        st.code(diag["live"]["erro"], language=None)
     if erro:
         st.error(erro)
     elif not produtos:
