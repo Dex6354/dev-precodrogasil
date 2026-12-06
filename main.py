@@ -7,6 +7,10 @@ import json
 from html import escape
 from urllib.parse import quote_plus, urljoin
 from bs4 import BeautifulSoup
+try:
+    from curl_cffi import requests as cffi_requests  # imita a conexão (TLS) do Chrome
+except Exception:
+    cffi_requests = None
 from concurrent.futures import ThreadPoolExecutor
 
 # --- CONFIGURAÇÕES E CONSTANTES ---
@@ -373,7 +377,27 @@ def buscar_algolia(termo, indice):
     return produtos, primeiro_hit, None
 
 
-def _consulta_gql(skus):
+def _nova_sessao(termo):
+    """Sessão que imita o Chrome (se curl_cffi estiver instalado) e já visita a busca para pegar cookies."""
+    if cffi_requests is not None:
+        sessao, transporte = cffi_requests.Session(impersonate="chrome"), "curl_cffi"
+    else:
+        sessao, transporte = requests.Session(), "requests"
+        sessao.headers.update({"User-Agent": HEADERS["User-Agent"]})
+    pagina = f"{BASE_URL}/search?w={quote_plus(termo)}&search-type=direct"
+    status = None
+    try:
+        r = sessao.get(pagina, headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": HEADERS["Accept-Language"],
+        }, timeout=20)
+        status = r.status_code
+    except Exception as e:
+        status = e.__class__.__name__
+    return sessao, transporte, pagina, status
+
+
+def _consulta_gql(sessao, pagina, skus):
     """Retorna (lista_de_produtos | None, erro)."""
     corpo = {
         "operationName": "GetProductsBySkuList",
@@ -384,14 +408,16 @@ def _consulta_gql(skus):
         "Content-Type": "application/json",
         "Accept": "*/*",
         "Origin": BASE_URL,
-        "Referer": BASE_URL + "/search?w=dipirona&search-type=direct",
-        "User-Agent": HEADERS["User-Agent"],
+        "Referer": pagina,
         "Accept-Language": HEADERS["Accept-Language"],
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
         "x-graphql-operation": "query-GetProductsBySkuList",
     }
     try:
-        r = requests.post(GQL_URL, headers=headers, data=json.dumps(corpo), timeout=20)
-    except requests.RequestException as e:
+        r = sessao.post(GQL_URL, headers=headers, data=json.dumps(corpo), timeout=20)
+    except Exception as e:
         return None, f"conexão: {e.__class__.__name__}"
     if r.status_code != 200:
         return None, f"status {r.status_code}: {r.text[:150]}"
@@ -422,20 +448,21 @@ def _ler_precos(lista, destino):
         }
 
 
-def buscar_precos_live(skus):
+def buscar_precos_live(skus, termo="dipirona"):
     """Preço atual (livePrice) de cada SKU. Retorna (dict, info)."""
-    info, precos = {"variante": "GetProductsBySkuList", "erro": None}, {}
+    precos = {}
     skus = list(skus)
+    sessao, transporte, pagina, status_pagina = _nova_sessao(termo)
+    info = {"variante": f"GetProductsBySkuList via {transporte} (página: {status_pagina})", "erro": None}
     blocos = [skus[i:i + SKUS_POR_CONSULTA] for i in range(0, len(skus), SKUS_POR_CONSULTA)]
-    if not blocos:
-        return precos, info
-    with ThreadPoolExecutor(max_workers=6) as exe:
-        for lista, erro in exe.map(_consulta_gql, blocos):
-            if lista is not None:
-                _ler_precos(lista, precos)
-            elif erro:
-                info["erro"] = erro
-    if not precos and not info["erro"]:
+    for bloco in blocos:
+        lista, erro = _consulta_gql(sessao, pagina, bloco)
+        if lista is not None:
+            _ler_precos(lista, precos)
+        elif erro:
+            info["erro"] = f"[{transporte}] {erro}"
+            break
+    if blocos and not precos and not info["erro"]:
         info["erro"] = "A consulta não devolveu preços."
     return precos, info
 
@@ -479,7 +506,7 @@ def buscar_drogasil(termo_usuario, indice_algolia=""):
             candidatos.append(p)
 
     # Preço real (ao vivo). O preço do Algolia é só uma referência e pode estar errado.
-    precos, info_live = buscar_precos_live([p["id"] for p in candidatos])
+    precos, info_live = buscar_precos_live([p["id"] for p in candidatos], termo_usuario)
     diag["live"] = info_live
 
     finais = []
