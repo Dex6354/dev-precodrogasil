@@ -606,9 +606,9 @@ def render_item(p):
     if p["preco_antigo"]:
         desc = round(100 * (p["preco_antigo"] - p["preco"]) / p["preco_antigo"])
         preco_html = (
-            f"<div><b>{moeda(p['preco'])}</b><br>"
-            f"<span style='color:red;font-weight:bold;'>({desc}% OFF)</span></div>"
             f"<div><span style='color:gray; text-decoration: line-through;'>{moeda(p['preco_antigo'])}</span></div>"
+            f"<div><b>{moeda(p['preco'])}</b> "
+            f"<span style='color:red;font-weight:bold;'>({desc}% OFF)</span></div>"
         )
     else:
         preco_html = f"<div><b>{moeda(p['preco'])}</b></div>"
@@ -686,7 +686,7 @@ function render(){
     let preco='<div class="pr">'+fmt(p.preco)+'</div>';
     if(p.de&&p.de>p.preco){
       const d=Math.round(100*(p.de-p.preco)/p.de);
-      preco+='<div><span class="off">('+d+'% OFF)</span></div><div class="old">'+fmt(p.de)+'</div>';
+      preco='<div class="old">'+fmt(p.de)+'</div><div class="pr">'+fmt(p.preco)+' <span class="off">('+d+'% OFF)</span></div>';
     }
     let extra='';
     if(p.q) extra+='<div class="g">'+fmt(p.preco/p.q)+'/'+esc(p.suf)+'</div>';
