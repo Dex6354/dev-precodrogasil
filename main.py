@@ -20,14 +20,23 @@ ALGOLIA_URL = f"https://{ALGOLIA_APP.lower()}-dsn.algolia.net/1/indexes/*/querie
 ALGOLIA_INDICES = ["drogasil-rd-product-index", "drogasil-rd-product-index_default"]
 HITS_POR_PAGINA = 48
 GQL_URL = BASE_URL + "/api/next/busca/graphql"
-SKUS_POR_CONSULTA = 24
-# Formas possíveis do argumento de productsBySkuList (o servidor diz qual é a certa em caso de erro)
-GQL_VARIANTES = [
-    ("productsInput", lambda skus: "productsInput: [" + ", ".join(f'{{sku: "{x}"}}' for x in skus) + "]"),
-    ("skuList", lambda skus: "skuList: [" + ", ".join(f'"{x}"' for x in skus) + "]"),
-    ("skus", lambda skus: "skus: [" + ", ".join(f'"{x}"' for x in skus) + "]"),
-    ("products", lambda skus: "products: [" + ", ".join(f'{{sku: "{x}", quantity: 1}}' for x in skus) + "]"),
-]
+SKUS_POR_CONSULTA = 48
+GQL_QUERY = """query GetProductsBySkuList($skuList: [String!]!, $origin: String!, $hasVariants: Boolean!) {
+  productsBySkuList(input: {skuList: $skuList, origin: $origin}) {
+    sku
+    name
+    liveComposition {
+      livePrice {
+        discountPercentage
+        valueFrom
+        valueTo
+        type
+        pixPrice { value discountPercentage }
+      }
+      liveStock { qty }
+    }
+  }
+}"""
 DEFAULT_IMAGE_URL = "https://rawcdn.githack.com/gymbr/precosmercados/main/sem-imagem.png"
 FOOTER_HEIGHT = "56px"
 
@@ -364,23 +373,24 @@ def buscar_algolia(termo, indice):
     return produtos, primeiro_hit, None
 
 
-def _consulta_gql(argumento, skus):
+def _consulta_gql(skus):
     """Retorna (lista_de_produtos | None, erro)."""
-    consulta = (
-        "query { productsBySkuList(" + argumento(skus) + ") { sku name "
-        "liveComposition { livePrice { discountPercentage valueFrom valueTo pixPrice type } "
-        "liveStock { qty } } } }"
-    )
+    corpo = {
+        "operationName": "GetProductsBySkuList",
+        "variables": {"skuList": [str(x) for x in skus], "origin": "search", "hasVariants": False},
+        "query": GQL_QUERY,
+    }
     headers = {
         "Content-Type": "application/json",
-        "Accept": "application/json",
+        "Accept": "*/*",
         "Origin": BASE_URL,
-        "Referer": BASE_URL + "/",
+        "Referer": BASE_URL + "/search?w=dipirona&search-type=direct",
         "User-Agent": HEADERS["User-Agent"],
         "Accept-Language": HEADERS["Accept-Language"],
+        "x-graphql-operation": "query-GetProductsBySkuList",
     }
     try:
-        r = requests.post(GQL_URL, headers=headers, data=json.dumps({"query": consulta}), timeout=20)
+        r = requests.post(GQL_URL, headers=headers, data=json.dumps(corpo), timeout=20)
     except requests.RequestException as e:
         return None, f"conexão: {e.__class__.__name__}"
     if r.status_code != 200:
@@ -403,41 +413,30 @@ def _ler_precos(lista, destino):
         comp = it.get("liveComposition") or {}
         lp = comp.get("livePrice") or {}
         estoque = comp.get("liveStock") or {}
+        pix = lp.get("pixPrice")
         destino[str(it["sku"])] = {
             "valor_por": para_float(lp.get("valueTo")),
             "valor_de": para_float(lp.get("valueFrom")),
-            "pix": para_float(lp.get("pixPrice")),
+            "pix": para_float(pix.get("value")) if isinstance(pix, dict) else para_float(pix),
             "qtd": estoque.get("qty"),
         }
 
 
 def buscar_precos_live(skus):
     """Preço atual (livePrice) de cada SKU. Retorna (dict, info)."""
-    info, precos = {"variante": None, "erro": None}, {}
+    info, precos = {"variante": "GetProductsBySkuList", "erro": None}, {}
     skus = list(skus)
     blocos = [skus[i:i + SKUS_POR_CONSULTA] for i in range(0, len(skus), SKUS_POR_CONSULTA)]
     if not blocos:
         return precos, info
-
-    erros, escolhida = [], None
-    for nome, arg in GQL_VARIANTES:
-        lista, erro = _consulta_gql(arg, blocos[0])
-        if lista is not None:
-            escolhida = arg
-            info["variante"] = nome
-            _ler_precos(lista, precos)
-            break
-        erros.append(f"{nome}: {erro}")
-    if escolhida is None:
-        info["erro"] = " | ".join(erros)
-        return precos, info
-
     with ThreadPoolExecutor(max_workers=6) as exe:
-        for lista, erro in exe.map(lambda b: _consulta_gql(escolhida, b), blocos[1:]):
+        for lista, erro in exe.map(_consulta_gql, blocos):
             if lista is not None:
                 _ler_precos(lista, precos)
             elif erro:
                 info["erro"] = erro
+    if not precos and not info["erro"]:
+        info["erro"] = "A consulta não devolveu preços."
     return precos, info
 
 
