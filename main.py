@@ -25,20 +25,76 @@ ALGOLIA_INDICES = ["drogasil-rd-product-index", "drogasil-rd-product-index_defau
 HITS_POR_PAGINA = 48
 GQL_URL = BASE_URL + "/api/next/busca/graphql"
 SKUS_POR_CONSULTA = 48
+# Consulta idêntica à que o próprio site envia (copiada do HAR); o servidor rejeita consultas diferentes ("Invalid request")
 GQL_QUERY = """query GetProductsBySkuList($skuList: [String!]!, $origin: String!, $hasVariants: Boolean!) {
   productsBySkuList(input: {skuList: $skuList, origin: $origin}) {
     sku
     name
+    variant @include(if: $hasVariants) {
+      numberOfVariants
+      oldestSonSku
+      variantTypes {
+        label
+        value
+        __typename
+      }
+      __typename
+    }
     liveComposition {
       livePrice {
         discountPercentage
         valueFrom
         valueTo
+        lmpmQty
+        lmpmValueTo
+        updateAt
         type
-        pixPrice { value discountPercentage }
+        domain
+        pixPrice {
+          value
+          discountPercentage
+          msDiscountPercentage
+          __typename
+        }
+        installments {
+          installment
+          value
+          __typename
+        }
+        __typename
       }
-      liveStock { qty }
+      liveStock {
+        qty
+        __typename
+      }
+      __typename
     }
+    campaign {
+      campaigns {
+        type
+        results {
+          entries {
+            key
+            value
+            __typename
+          }
+          __typename
+        }
+        __typename
+      }
+      installmentFee {
+        discountDomain
+        installments {
+          quantity
+          value
+          fee
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __typename
   }
 }"""
 DEFAULT_IMAGE_URL = "https://rawcdn.githack.com/gymbr/precosmercados/main/sem-imagem.png"
@@ -409,7 +465,7 @@ def _consulta_gql(sessao, pagina, skus):
         "Accept": "*/*",
         "Origin": BASE_URL,
         "Referer": pagina,
-        "Accept-Language": HEADERS["Accept-Language"],
+        "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
         "Sec-Fetch-Dest": "empty",
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "same-origin",
