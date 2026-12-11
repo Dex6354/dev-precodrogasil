@@ -2,6 +2,7 @@ import streamlit as st
 import requests
 import unicodedata
 import re
+import os
 from html import escape
 from urllib.parse import quote_plus, urljoin, urlsplit, urlunsplit, parse_qsl, urlencode
 from bs4 import BeautifulSoup
@@ -92,7 +93,7 @@ def calcular_preco_unitario(nome, preco):
     return None, None
 
 
-# --- EXTRAÇÃO DE PRODUTOS DA DROGARIA CAMPEA (HTML renderizado no servidor) ---
+# --- ACESSO AO SITE (Cloudflare bloqueia IP de datacenter; por isso há várias rotas) ---
 HEADERS_NAV = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -104,40 +105,118 @@ HEADERS_NAV = {
     "Referer": BASE_URL + "/",
 }
 PERFIS = ["chrome", "chrome_android", "edge", "safari", "safari_ios"]
-_ultimo_perfil = {"nome": None}
+_ultimo = {"rota": None}
 
 
-def _get(url):
-    """GET que tenta várias 'identidades' de navegador (TLS + cabeçalhos coerentes). Retorna (response, erro)."""
+def _secret(nome):
+    """Lê de st.secrets ou variável de ambiente (opcional)."""
+    try:
+        v = st.secrets.get(nome)
+    except Exception:
+        v = None
+    return v or os.environ.get(nome)
+
+
+def _html_valido(txt):
+    return bool(txt) and ("item-product" in txt or "list-products" in txt or "Convertize" in txt or "convertiez" in txt)
+
+
+def _rota_direta(url):
+    """Acesso direto imitando navegador (TLS + cabeçalhos). Retorna (html, status)."""
+    proxy = _secret("CAMPEA_HTTP_PROXY")
+    proxies = {"http": proxy, "https": proxy} if proxy else None
     status = None
     if cffi_requests is not None:
-        perfis = ([_ultimo_perfil["nome"]] if _ultimo_perfil["nome"] else []) + \
-                 [p for p in PERFIS if p != _ultimo_perfil["nome"]]
-        for perfil in perfis:
+        for perfil in PERFIS:
             try:
-                # sem User-Agent próprio: o curl_cffi envia o do perfil, coerente com o TLS
-                r = cffi_requests.get(url, headers=HEADERS_NAV, timeout=20, impersonate=perfil, allow_redirects=True)
+                r = cffi_requests.get(url, headers=HEADERS_NAV, timeout=20, impersonate=perfil,
+                                      allow_redirects=True, proxies=proxies)
             except Exception as e:
                 status = e.__class__.__name__
                 continue
-            if r.status_code == 200:
-                _ultimo_perfil["nome"] = perfil
-                return r, None
+            if r.status_code == 200 and _html_valido(r.text):
+                return r.text, 200
             status = r.status_code
-    else:
+        return None, status
+    try:
+        r = requests.get(url, headers={**HEADERS_NAV, "User-Agent": HEADERS["User-Agent"]},
+                         timeout=20, allow_redirects=True, proxies=proxies)
+    except Exception as e:
+        return None, e.__class__.__name__
+    if r.status_code == 200 and _html_valido(r.text):
+        return r.text, 200
+    return None, r.status_code
+
+
+def _rota_jina(url):
+    """Leitor público r.jina.ai (busca por IPs diferentes), pedindo o HTML bruto."""
+    try:
+        r = requests.get("https://r.jina.ai/" + url, timeout=40,
+                         headers={"X-Return-Format": "html", "Accept": "text/html"})
+    except Exception as e:
+        return None, e.__class__.__name__
+    if r.status_code == 200 and _html_valido(r.text):
+        return r.text, 200
+    return None, r.status_code
+
+
+def _rota_allorigins(url):
+    """Relay público api.allorigins.win."""
+    try:
+        r = requests.get("https://api.allorigins.win/raw", params={"url": url}, timeout=30)
+    except Exception as e:
+        return None, e.__class__.__name__
+    if r.status_code == 200 and _html_valido(r.text):
+        return r.text, 200
+    return None, r.status_code
+
+
+def _rota_relay(modelo):
+    """Cria uma rota via relay público; modelo recebe a URL já codificada."""
+    def rota(url):
         try:
-            r = requests.get(url, headers={**HEADERS_NAV, "User-Agent": HEADERS["User-Agent"]},
-                             timeout=20, allow_redirects=True)
+            r = requests.get(modelo.format(url=quote_plus(url)), timeout=30, headers={"User-Agent": HEADERS["User-Agent"]})
         except Exception as e:
-            return None, f"Falha de conexão com a Drogaria Campea: {e.__class__.__name__}"
-        if r.status_code == 200:
-            return r, None
-        status = r.status_code
+            return None, e.__class__.__name__
+        if r.status_code == 200 and _html_valido(r.text):
+            return r.text, 200
+        return None, r.status_code
+    return rota
+
+
+ROTAS = {
+    "direta": _rota_direta,
+    "jina": _rota_jina,
+    "allorigins": _rota_allorigins,
+    "corsproxy": _rota_relay("https://corsproxy.io/?url={url}"),
+    "codetabs": _rota_relay("https://api.codetabs.com/v1/proxy/?quest={url}"),
+}
+
+
+def _get(url):
+    """Tenta as rotas (a última que funcionou primeiro). Retorna (html, erro)."""
+    ordem = list(ROTAS)
+    if _ultimo["rota"] in ordem:
+        ordem.remove(_ultimo["rota"])
+        ordem.insert(0, _ultimo["rota"])
+    status = {}
+    for nome in ordem:
+        html, st_ = ROTAS[nome](url)
+        if html:
+            _ultimo["rota"] = nome
+            return html, None
+        status[nome] = st_
+    detalhe = ", ".join(f"{k}: {v}" for k, v in status.items())
     dica = ""
-    if status == 403:
-        dica = (" O site (Cloudflare) está bloqueando o IP do servidor do app."
-                + ("" if cffi_requests else " Instale 'curl_cffi' no requirements.txt."))
-    return None, f"A Drogaria Campea respondeu com status {status}.{dica}"
+    if 403 in status.values():
+        dica = " O site (Cloudflare) está bloqueando o IP do servidor do app."
+    return None, f"Não consegui acessar a Drogaria Campea ({detalhe}).{dica}"
+
+
+def _slug(termo):
+    t = remover_acentos(termo)
+    t = re.sub(r"[^a-z0-9]+", "-", t).strip("-")
+    return t
 
 
 def _url_pagina(url_base, pagina):
@@ -202,17 +281,25 @@ def buscar_drogaria(termo_usuario):
     if not palavras_chave:
         return [], None
 
-    r, erro = _get(URL_BUSCA.format(termo=quote_plus(termo_usuario)))
-    if erro:
+    slug = _slug(termo_usuario)
+    candidatas = ([f"{BASE_URL}/{slug}/"] if slug else []) + [URL_BUSCA.format(termo=quote_plus(termo_usuario))]
+
+    html, erro, url_base = None, None, None
+    for u in candidatas:
+        html, erro = _get(u)
+        if html:
+            url_base = u
+            break
+    if not html:
         return [], erro
-    url_base = str(r.url)
-    brutos, soup = _produtos_do_html(r.text)
+
+    brutos, soup = _produtos_do_html(html)
     total = min(_total_paginas(soup), PAGINAS_MAXIMAS)
     for pg in range(2, total + 1):
-        r, erro = _get(_url_pagina(url_base, pg))
+        html, erro = _get(_url_pagina(url_base, pg))
         if erro:
             break
-        prods, _ = _produtos_do_html(r.text)
+        prods, _ = _produtos_do_html(html)
         brutos.extend(prods)
 
     vistos, finais = set(), []
