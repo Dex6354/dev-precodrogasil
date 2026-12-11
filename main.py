@@ -13,37 +13,20 @@ except Exception:
     cffi_requests = None
 
 # --- CONFIGURAÇÕES E CONSTANTES ---
-BASE_URL = "https://www.drogariascampea.com.br"
-NOME_LOJA = "Drogarias Campeã"
+BASE_URL = "https://drogariayamafarma.com.br"
+NOME_LOJA = "Drogaria YamaFarma"
+# O site é WordPress + WooCommerce. A API pública "Store API" devolve JSON dos produtos.
+URL_STORE_API = BASE_URL + "/wp-json/wc/store/v1/products"
+# Plano B: página de busca do WooCommerce (HTML)
+URL_BUSCA_HTML = BASE_URL + "/?s={termo}&post_type=product"
+POR_PAGINA = 100
 PAGINAS_MAXIMAS = 5
-POR_PAGINA = 50
 DEFAULT_IMAGE_URL = "https://rawcdn.githack.com/gymbr/precosmercados/main/sem-imagem.png"
 FOOTER_HEIGHT = "56px"
 
-# 1) API de catálogo da VTEX (se a loja usar essa plataforma)
-URL_CATALOGO = BASE_URL + "/api/catalog_system/pub/products/search"
-URL_INTELIGENTE = BASE_URL + "/api/io/_v/api/intelligent-search/product_search"
-# 2) Páginas de busca em HTML (testadas em ordem até alguma devolver produtos)
-URLS_BUSCA = [
-    BASE_URL + "/busca?q={termo}",
-    BASE_URL + "/search?q={termo}",
-    BASE_URL + "/busca?t={termo}",
-    BASE_URL + "/{termo}?_q={termo}&map=ft",
-    BASE_URL + "/catalogsearch/result/?q={termo}",
-    BASE_URL + "/buscar?q={termo}",
-    BASE_URL + "/busca/{termo}",
-    BASE_URL + "/?s={termo}&post_type=product",
-]
-PARAMS_PAGINA = ["page", "pagina", "p"]
-
-RE_PRECO = re.compile(r"R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})")
-RE_DE_POR = re.compile(
-    r"De:?\s*R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}).{0,40}?Por:?\s*R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})",
-    re.I | re.S)
-
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
+    "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
     "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
     "Referer": BASE_URL + "/",
 }
@@ -57,17 +40,27 @@ def remover_acentos(texto):
 
 
 def para_float(valor):
-    """Converte número ou texto ('R$ 12,90') em float. Retorna None se não der."""
+    """Converte número ou texto ('R$ 12,90', 'R$26.00', 'R$1.234,56') em float."""
     if valor is None or isinstance(valor, bool):
         return None
     if isinstance(valor, (int, float)):
         return float(valor)
     if isinstance(valor, str):
-        t = re.sub(r'[^\d,.\-]', '', valor)
+        t = re.sub(r'[^\d,.]', '', valor)
         if not t:
             return None
-        if ',' in t:
+        if ',' in t and '.' in t:
+            # o último separador é o decimal
+            if t.rfind(',') > t.rfind('.'):
+                t = t.replace('.', '').replace(',', '.')
+            else:
+                t = t.replace(',', '')
+        elif ',' in t:
             t = t.replace('.', '').replace(',', '.')
+        elif '.' in t:
+            # "26.00" = decimal; "1.234" = milhar
+            if not re.search(r'\.\d{1,2}$', t):
+                t = t.replace('.', '')
         try:
             return float(t)
         except ValueError:
@@ -129,277 +122,151 @@ def _get(url, params=None):
             r = requests.get(url, params=params, headers=HEADERS, timeout=20)
     except Exception as e:
         return None, None, f"conexão: {e.__class__.__name__}"
-    # a VTEX responde 206 (conteúdo parcial) quando se usa _from/_to; é normal
-    if r.status_code not in (200, 206):
+    if r.status_code != 200:
         return None, r.status_code, f"status {r.status_code}"
     return r.text, r.status_code, None
 
 
-# --- ESTRATÉGIA 1: API VTEX ---
-def _url_imagem_vtex(item):
-    for img in (item.get("images") or []):
-        u = img.get("imageUrl") or img.get("imageTag")
-        if isinstance(u, str) and u.startswith(("http://", "https://", "//")):
-            u = "https:" + u if u.startswith("//") else u
-            return u.replace("http://", "https://", 1)
-    return DEFAULT_IMAGE_URL
+# --- ESTRATÉGIA 1: WooCommerce Store API (JSON) ---
+def _valor_menor_unidade(v, casas):
+    """A Store API devolve preços como texto em centavos ('2600' = 26,00)."""
+    try:
+        return int(str(v)) / (10 ** casas)
+    except (ValueError, TypeError):
+        return None
 
 
-def _melhor_oferta(item):
-    melhor = None
-    for s in (item.get("sellers") or []):
-        o = s.get("commertialOffer") or {}
-        preco = para_float(o.get("Price"))
-        if not preco or preco <= 0:
-            continue
-        if not o.get("IsAvailable", True) or (o.get("AvailableQuantity") or 0) <= 0:
-            continue
-        if melhor is None or preco < melhor["preco"]:
-            lista = para_float(o.get("ListPrice"))
-            melhor = {"preco": preco, "lista": lista if (lista and lista > preco) else None}
-    return melhor
+def _normalizar_store_api(p):
+    if not isinstance(p, dict):
+        return None
+    if p.get("is_in_stock") is False or p.get("is_purchasable") is False:
+        return None
+    nome = BeautifulSoup(p.get("name") or "", "html.parser").get_text(" ", strip=True)
+    if len(nome) < 3:
+        return None
+    pr = p.get("prices") or {}
+    casas = pr.get("currency_minor_unit", 2)
+    preco = _valor_menor_unidade(pr.get("price"), casas)
+    if not preco or preco <= 0:
+        return None
+    regular = _valor_menor_unidade(pr.get("regular_price"), casas)
+    antigo = regular if (regular and regular > preco) else None
+    link = p.get("permalink") or BASE_URL
+    img = DEFAULT_IMAGE_URL
+    for im in (p.get("images") or []):
+        u = im.get("thumbnail") or im.get("src")
+        if u:
+            img = urljoin(BASE_URL, u)
+            break
+    return {"id": str(p.get("id") or link), "nome": nome, "marca": "", "preco": preco,
+            "preco_antigo": antigo, "pix": None, "link": link, "img": img}
 
 
-def _normalizar_vtex(prod):
-    saida = []
-    itens = prod.get("items") or []
-    nome_base = (prod.get("productName") or "").strip()
-    marca = prod.get("brand") or ""
-    link = prod.get("link")
-    if not link and prod.get("linkText"):
-        link = f"/{prod['linkText']}/p"
-    link = urljoin(BASE_URL, link) if isinstance(link, str) and link else BASE_URL
-    for it in itens:
-        oferta = _melhor_oferta(it)
-        if not oferta:
-            continue
-        nome = nome_base
-        if len(itens) > 1:
-            nome = (it.get("nameComplete") or it.get("name") or nome_base).strip()
-        if len(nome) < 3:
-            continue
-        saida.append({
-            "id": str(it.get("itemId") or link), "nome": nome,
-            "marca": marca if isinstance(marca, str) else "",
-            "preco": oferta["preco"], "preco_antigo": oferta["lista"], "pix": None,
-            "link": link, "img": _url_imagem_vtex(it),
-        })
-    return saida
-
-
-def _estrategia_vtex(termo, diag):
-    # catálogo
+def _estrategia_store_api(termo, diag):
     produtos = []
-    for pg in range(PAGINAS_MAXIMAS):
-        params = {"ft": termo, "_from": pg * POR_PAGINA, "_to": pg * POR_PAGINA + POR_PAGINA - 1}
-        texto, status, erro = _get(URL_CATALOGO, params)
+    for pg in range(1, PAGINAS_MAXIMAS + 1):
+        params = {"search": termo, "per_page": POR_PAGINA, "page": pg}
+        texto, status, erro = _get(URL_STORE_API, params)
         if texto is None:
-            diag.append({"tentativa": "VTEX catálogo", "status": status, "itens": 0, "erro": erro})
+            if pg == 1:
+                diag.append({"tentativa": "WooCommerce Store API", "status": status, "itens": 0, "erro": erro})
             break
         try:
             dados = json.loads(texto)
         except ValueError:
-            diag.append({"tentativa": "VTEX catálogo", "status": status, "itens": 0, "erro": "não é JSON"})
+            diag.append({"tentativa": "WooCommerce Store API", "status": status, "itens": 0, "erro": "não é JSON"})
             break
         if not isinstance(dados, list):
+            diag.append({"tentativa": "WooCommerce Store API", "status": status, "itens": 0,
+                         "erro": str(dados)[:150]})
             break
-        for prod in dados:
-            produtos.extend(_normalizar_vtex(prod))
+        for p in dados:
+            n = _normalizar_store_api(p)
+            if n:
+                produtos.append(n)
         if len(dados) < POR_PAGINA:
             break
     if produtos:
-        diag.append({"tentativa": "VTEX catálogo", "status": 200, "itens": len(produtos), "erro": None})
-        return produtos
-
-    # busca inteligente
-    for pg in range(1, PAGINAS_MAXIMAS + 1):
-        params = {"query": termo, "page": pg, "count": 48, "locale": "pt-BR"}
-        texto, status, erro = _get(URL_INTELIGENTE, params)
-        if texto is None:
-            diag.append({"tentativa": "VTEX busca inteligente", "status": status, "itens": 0, "erro": erro})
-            break
-        try:
-            dados = json.loads(texto)
-        except ValueError:
-            diag.append({"tentativa": "VTEX busca inteligente", "status": status, "itens": 0, "erro": "não é JSON"})
-            break
-        lista = dados.get("products") if isinstance(dados, dict) else None
-        if not lista:
-            break
-        for prod in lista:
-            produtos.extend(_normalizar_vtex(prod))
-        if len(lista) < 48:
-            break
-    if produtos:
-        diag.append({"tentativa": "VTEX busca inteligente", "status": 200, "itens": len(produtos), "erro": None})
+        diag.append({"tentativa": "WooCommerce Store API", "status": 200, "itens": len(produtos), "erro": None})
     return produtos
 
 
-# --- ESTRATÉGIA 2: HTML DA PÁGINA DE BUSCA ---
-def _produtos_jsonld(soup):
-    """Produtos declarados em <script type='application/ld+json'> (schema.org)."""
-    achados = []
-
-    def visitar(o):
-        if isinstance(o, list):
-            for x in o:
-                visitar(x)
-        elif isinstance(o, dict):
-            tipo = o.get("@type")
-            tipos = tipo if isinstance(tipo, list) else [tipo]
-            if "Product" in tipos:
-                ofertas = o.get("offers")
-                if isinstance(ofertas, list) and ofertas:
-                    ofertas = ofertas[0]
-                preco = None
-                if isinstance(ofertas, dict):
-                    preco = para_float(ofertas.get("price") or ofertas.get("lowPrice"))
-                    if "OutOfStock" in str(ofertas.get("availability", "")):
-                        preco = None
-                nome = o.get("name")
-                url = o.get("url") or (ofertas.get("url") if isinstance(ofertas, dict) else None)
-                img = o.get("image")
-                if isinstance(img, list) and img:
-                    img = img[0]
-                if isinstance(img, dict):
-                    img = img.get("url")
-                if preco and preco > 0 and isinstance(nome, str) and len(nome) >= 3 and url:
-                    achados.append({
-                        "id": str(url), "nome": nome.strip(), "marca": "", "preco": preco,
-                        "preco_antigo": None, "pix": None, "link": urljoin(BASE_URL, url),
-                        "img": urljoin(BASE_URL, img) if isinstance(img, str) and img else DEFAULT_IMAGE_URL,
-                    })
-            for v in o.values():
-                if isinstance(v, (dict, list)):
-                    visitar(v)
-
-    for tag in soup.find_all("script", type=re.compile("ld\\+json", re.I)):
-        try:
-            visitar(json.loads(tag.string or tag.get_text() or ""))
-        except (ValueError, TypeError):
-            continue
-    return achados
-
-
-def _imagem_do_cartao(card):
-    for img in card.find_all("img"):
-        for attr in ("data-src", "data-original", "data-lazy", "data-lazy-src", "src"):
-            u = img.get(attr)
-            if not u and attr == "src":
-                u = (img.get("srcset") or "").split(" ")[0]
-            if not isinstance(u, str) or not u or u.startswith("data:"):
-                continue
-            baixo = u.lower()
-            if baixo.endswith(".svg") or "placeholder" in baixo or "loading" in baixo or "lazy.gif" in baixo:
-                continue
-            return urljoin(BASE_URL, u)
-    return DEFAULT_IMAGE_URL
-
-
-def _cartoes_genericos(soup):
-    """Acha os blocos mais internos que têm link + imagem + preço (R$): cada um é um produto."""
-    candidatos = []
-    for el in soup.find_all(["li", "div", "article"]):
-        if not el.find("a", href=True) or not el.find("img"):
-            continue
-        txt = el.get_text(" ", strip=True)
-        if "R$" not in txt or len(txt) > 700:
-            continue
-        candidatos.append(el)
-    ids = {id(c) for c in candidatos}
-    return [c for c in candidatos
-            if not any(id(d) in ids for d in c.find_all(["li", "div", "article"]))]
+# --- ESTRATÉGIA 2: HTML da busca do WooCommerce ---
+def _preco_do_elemento(el):
+    """Lê preço atual e antigo de um bloco .price do WooCommerce."""
+    if el is None:
+        return None, None
+    ins = el.find("ins")
+    dele = el.find("del")
+    if ins is not None:
+        atual = para_float((ins.find(class_="woocommerce-Price-amount") or ins).get_text(" ", strip=True))
+        antigo = para_float((dele.find(class_="woocommerce-Price-amount") or dele).get_text(" ", strip=True)) if dele else None
+    else:
+        am = el.find(class_="woocommerce-Price-amount")
+        atual = para_float((am or el).get_text(" ", strip=True))
+        antigo = None
+    if antigo is not None and (atual is None or antigo <= atual):
+        antigo = None
+    return atual, antigo
 
 
 def _produtos_do_html(html):
     soup = BeautifulSoup(html, "html.parser")
-    achados = _produtos_jsonld(soup)
-    vistos = {p["link"] for p in achados}
-    for card in _cartoes_genericos(soup):
-        texto = card.get_text(" ", strip=True)
-        if re.search(r"indispon[ií]vel|esgotad|avise-me", texto, re.I):
+    achados, vistos = [], set()
+    blocos = soup.select("li.product, div.product.type-product, article.product")
+    if not blocos:
+        blocos = [a.find_parent(["li", "div", "article"]) for a in soup.select('a[href*="/product/"]')]
+    for bloco in blocos:
+        if bloco is None:
             continue
-        # link
-        link = None
-        for a in card.find_all("a", href=True):
-            h = a["href"].strip()
-            if h and not h.startswith(("#", "javascript:", "mailto:", "tel:")):
-                link = urljoin(BASE_URL, h)
-                break
-        if not link or link in vistos:
+        a = bloco.select_one('a[href*="/product/"]')
+        if not a:
             continue
-        # nome
-        nome = ""
-        for tag in card.find_all(["h1", "h2", "h3", "h4", "h5"]):
-            nome = tag.get_text(" ", strip=True)
-            if len(nome) >= 4:
-                break
-        if len(nome) < 4:
-            for a in card.find_all("a", href=True):
-                nome = (a.get("title") or "").strip()
-                if len(nome) >= 4:
-                    break
-        if len(nome) < 4:
-            img = card.find("img")
-            nome = ((img.get("alt") or img.get("title") or "") if img else "").strip()
-        if len(nome) < 4:
-            for a in card.find_all("a", href=True):
-                nome = a.get_text(" ", strip=True)
-                if len(nome) >= 4:
-                    break
-        if len(nome) < 4 or re.fullmatch(r"(comprar|adicionar|ver mais|detalhes)", nome, re.I):
+        link = urljoin(BASE_URL, a["href"])
+        if link in vistos:
             continue
-        # preço (De/Por ou único)
-        antigo = None
-        m = RE_DE_POR.search(texto)
-        if m:
-            antigo, preco = para_float(m.group(1)), para_float(m.group(2))
-        else:
-            m = RE_PRECO.search(texto)
-            preco = para_float(m.group(1)) if m else None
+        titulo = bloco.select_one(".woocommerce-loop-product__title, h2, h3, h4")
+        nome = titulo.get_text(" ", strip=True) if titulo else (a.get("title") or "").strip()
+        if len(nome) < 3:
+            img = bloco.find("img")
+            nome = (img.get("alt") or "").strip() if img else ""
+        if len(nome) < 3:
+            continue
+        if re.search(r"esgotado|indispon[ií]vel|sem estoque", bloco.get_text(" ", strip=True), re.I):
+            continue
+        preco, antigo = _preco_do_elemento(bloco.select_one(".price"))
         if not preco or preco <= 0:
             continue
-        if antigo is not None and antigo <= preco:
-            antigo = None
+        img_tag = bloco.find("img")
+        img = DEFAULT_IMAGE_URL
+        if img_tag:
+            u = img_tag.get("data-src") or img_tag.get("src") or ""
+            if u and not u.startswith("data:"):
+                img = urljoin(BASE_URL, u)
         vistos.add(link)
-        achados.append({
-            "id": link, "nome": nome, "marca": "", "preco": preco, "preco_antigo": antigo,
-            "pix": None, "link": link, "img": _imagem_do_cartao(card),
-        })
+        achados.append({"id": link, "nome": nome, "marca": "", "preco": preco, "preco_antigo": antigo,
+                        "pix": None, "link": link, "img": img})
     return achados
 
 
 def _estrategia_html(termo, diag):
-    t = quote_plus(termo)
-    for modelo in URLS_BUSCA:
-        url = modelo.format(termo=t)
-        html, status, erro = _get(url)
+    url = URL_BUSCA_HTML.format(termo=quote_plus(termo))
+    produtos, vistos = [], set()
+    for pg in range(1, PAGINAS_MAXIMAS + 1):
+        u = url if pg == 1 else f"{BASE_URL}/page/{pg}/?s={quote_plus(termo)}&post_type=product"
+        html, status, erro = _get(u)
         if html is None:
-            diag.append({"tentativa": url, "status": status, "itens": 0, "erro": erro})
-            continue
-        produtos = _produtos_do_html(html)
-        diag.append({"tentativa": url, "status": status, "itens": len(produtos), "erro": None})
-        if not produtos:
-            continue
-        vistos = {p["id"] for p in produtos}
-        param_ok = None
-        for pg in range(2, PAGINAS_MAXIMAS + 1):
-            sep = "&" if "?" in url else "?"
-            novos = []
-            for param in ([param_ok] if param_ok else PARAMS_PAGINA):
-                h2, _, _ = _get(f"{url}{sep}{param}={pg}")
-                if h2 is None:
-                    continue
-                novos = [p for p in _produtos_do_html(h2) if p["id"] not in vistos]
-                if novos:
-                    param_ok = param
-                    break
-            if not novos:
-                break
-            vistos.update(p["id"] for p in novos)
-            produtos.extend(novos)
-        return produtos
-    return []
+            if pg == 1:
+                diag.append({"tentativa": u, "status": status, "itens": 0, "erro": erro})
+            break
+        novos = [p for p in _produtos_do_html(html) if p["id"] not in vistos]
+        if pg == 1:
+            diag.append({"tentativa": u, "status": status, "itens": len(novos), "erro": None})
+        if not novos:
+            break
+        vistos.update(p["id"] for p in novos)
+        produtos.extend(novos)
+    return produtos
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -410,7 +277,7 @@ def buscar_loja(termo_usuario):
         return [], None, []
 
     diag = []
-    brutos = _estrategia_vtex(termo_usuario, diag)
+    brutos = _estrategia_store_api(termo_usuario, diag)
     if not brutos:
         brutos = _estrategia_html(termo_usuario, diag)
 
