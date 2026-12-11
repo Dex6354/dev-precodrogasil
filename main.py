@@ -3,6 +3,7 @@ import requests
 import unicodedata
 import re
 import os
+import time
 from html import escape
 from urllib.parse import quote_plus, urljoin, urlsplit, urlunsplit, parse_qsl, urlencode
 from bs4 import BeautifulSoup
@@ -106,6 +107,7 @@ HEADERS_NAV = {
 }
 PERFIS = ["chrome", "chrome_android", "edge", "safari", "safari_ios"]
 _ultimo = {"rota": None}
+_corpo = {"txt": ""}
 
 
 def _secret(nome):
@@ -135,6 +137,7 @@ def _rota_direta(url):
             except Exception as e:
                 status = e.__class__.__name__
                 continue
+            _corpo["txt"] = r.text
             if r.status_code == 200 and _html_valido(r.text):
                 return r.text, 200
             status = "200 sem lista de produtos" if r.status_code == 200 else r.status_code
@@ -144,6 +147,7 @@ def _rota_direta(url):
                          timeout=20, allow_redirects=True, proxies=proxies)
     except Exception as e:
         return None, e.__class__.__name__
+    _corpo["txt"] = r.text
     if r.status_code == 200 and _html_valido(r.text):
         return r.text, 200
     return None, ("200 sem lista de produtos" if r.status_code == 200 else r.status_code)
@@ -156,6 +160,7 @@ def _rota_jina(url):
                          headers={"X-Return-Format": "html", "Accept": "text/html"})
     except Exception as e:
         return None, e.__class__.__name__
+    _corpo["txt"] = r.text
     if r.status_code == 200 and _html_valido(r.text):
         return r.text, 200
     return None, ("200 sem lista de produtos" if r.status_code == 200 else r.status_code)
@@ -167,6 +172,7 @@ def _rota_allorigins(url):
         r = requests.get("https://api.allorigins.win/raw", params={"url": url}, timeout=30)
     except Exception as e:
         return None, e.__class__.__name__
+    _corpo["txt"] = r.text
     if r.status_code == 200 and _html_valido(r.text):
         return r.text, 200
     return None, ("200 sem lista de produtos" if r.status_code == 200 else r.status_code)
@@ -179,6 +185,7 @@ def _rota_relay(modelo):
             r = requests.get(modelo.format(url=quote_plus(url)), timeout=30, headers={"User-Agent": HEADERS["User-Agent"]})
         except Exception as e:
             return None, e.__class__.__name__
+        _corpo["txt"] = r.text
         if r.status_code == 200 and _html_valido(r.text):
             return r.text, 200
         return None, r.status_code
@@ -194,7 +201,13 @@ ROTAS = {
 }
 
 
-def _get(url):
+def _trecho(txt, n=400):
+    t = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", txt or "", flags=re.S | re.I)
+    t = re.sub(r"<[^>]+>", " ", t)
+    return re.sub(r"\s+", " ", t).strip()[:n]
+
+
+def _get(url, log=None):
     """Tenta as rotas (a última que funcionou primeiro). Retorna (html, erro)."""
     ordem = list(ROTAS)
     if _ultimo["rota"] in ordem:
@@ -202,7 +215,18 @@ def _get(url):
         ordem.insert(0, _ultimo["rota"])
     status = {}
     for nome in ordem:
+        _corpo["txt"] = ""
+        t0 = time.time()
         html, st_ = ROTAS[nome](url)
+        if log is not None:
+            corpo = html or _corpo["txt"]
+            log.append({
+                "url": url, "rota": nome, "status": st_, "ok": bool(html),
+                "segundos": round(time.time() - t0, 1), "bytes": len(corpo),
+                "item-product": corpo.count("item-product"),
+                "list-products": "list-products" in corpo,
+                "texto_inicial": _trecho(corpo),
+            })
         if html:
             _ultimo["rota"] = nome
             return html, None
@@ -276,33 +300,35 @@ def _total_paginas(soup):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def buscar_drogaria(termo_usuario):
-    """Retorna (produtos, erro)."""
+def buscar_drogaria(termo_usuario, debug=False):
+    """Retorna (produtos, erro, log). 'debug' entra na chave do cache."""
+    log = []
     palavras_chave = remover_acentos(termo_usuario).split()
     if not palavras_chave:
-        return [], None
+        return [], None, log
 
     slug = _slug(termo_usuario)
     candidatas = ([f"{BASE_URL}/{slug}/"] if slug else []) + [URL_BUSCA.format(termo=quote_plus(termo_usuario))]
 
     html, erro, url_base = None, None, None
     for u in candidatas:
-        html, erro = _get(u)
+        html, erro = _get(u, log)
         if html:
             url_base = u
             break
     if not html:
-        return [], erro
+        return [], erro, log
 
     brutos, soup = _produtos_do_html(html)
     total = min(_total_paginas(soup), PAGINAS_MAXIMAS)
     for pg in range(2, total + 1):
-        html, erro = _get(_url_pagina(url_base, pg))
+        html, erro = _get(_url_pagina(url_base, pg), log)
         if erro:
             break
         prods, _ = _produtos_do_html(html)
         brutos.extend(prods)
 
+    log.append({"etapa": "parse", "url_base": url_base, "produtos_brutos": len(brutos), "paginas": total})
     vistos, finais = set(), []
     for p in brutos:
         if p["id"] in vistos:
@@ -315,7 +341,9 @@ def buscar_drogaria(termo_usuario):
         p["calc_label"] = label or ""
         p["sort_val"] = val if val is not None else p["preco"]
         finais.append(p)
-    return finais, None
+    log.append({"etapa": "filtro", "palavras": palavras_chave, "unicos": len(vistos), "apos_filtro": len(finais),
+                "nomes_brutos": [p["nome"] for p in brutos[:8]]})
+    return finais, None, log
 
 
 # --- RENDERIZAÇÃO ---
@@ -405,15 +433,26 @@ st.markdown("""
 st.markdown("<h6>💊 Preços Drogaria Campea</h6>", unsafe_allow_html=True)
 termo = st.text_input("🔎 Digite o nome do produto:", "Dipirona").strip()
 ordem = "Menor preço unitário"
+debug = st.checkbox("🐞 Debug", value=False)
 
 if termo:
     with st.spinner("🔍 Buscando na Drogaria Campea..."):
-        produtos, erro = buscar_drogaria(termo)
+        produtos, erro, log = buscar_drogaria(termo, debug)
 
     if ordem == "Menor preço total":
         produtos = sorted(produtos, key=lambda x: x["preco"])
     else:
         produtos = sorted(produtos, key=lambda x: x["sort_val"])
+
+    if debug:
+        with st.expander("🐞 Debug da busca", expanded=True):
+            st.write({"rota_que_funcionou": _ultimo["rota"], "curl_cffi": cffi_requests is not None,
+                      "erro": erro, "qtd_final": len(produtos)})
+            for item in log:
+                st.json(item, expanded=False)
+            if st.button("Limpar cache"):
+                st.cache_data.clear()
+                st.rerun()
 
     if erro:
         st.error(erro)
