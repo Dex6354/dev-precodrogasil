@@ -118,7 +118,8 @@ def _secret(nome):
 
 
 def _html_valido(txt):
-    return bool(txt) and ("item-product" in txt or "list-products" in txt or "Convertize" in txt or "convertiez" in txt)
+    # só aceita páginas que realmente trazem a listagem de produtos (descarta páginas de bloqueio/desafio)
+    return bool(txt) and ("item-product" in txt or "list-products" in txt)
 
 
 def _rota_direta(url):
@@ -136,7 +137,7 @@ def _rota_direta(url):
                 continue
             if r.status_code == 200 and _html_valido(r.text):
                 return r.text, 200
-            status = r.status_code
+            status = "200 sem lista de produtos" if r.status_code == 200 else r.status_code
         return None, status
     try:
         r = requests.get(url, headers={**HEADERS_NAV, "User-Agent": HEADERS["User-Agent"]},
@@ -145,7 +146,7 @@ def _rota_direta(url):
         return None, e.__class__.__name__
     if r.status_code == 200 and _html_valido(r.text):
         return r.text, 200
-    return None, r.status_code
+    return None, ("200 sem lista de produtos" if r.status_code == 200 else r.status_code)
 
 
 def _rota_jina(url):
@@ -157,7 +158,7 @@ def _rota_jina(url):
         return None, e.__class__.__name__
     if r.status_code == 200 and _html_valido(r.text):
         return r.text, 200
-    return None, r.status_code
+    return None, ("200 sem lista de produtos" if r.status_code == 200 else r.status_code)
 
 
 def _rota_allorigins(url):
@@ -168,7 +169,7 @@ def _rota_allorigins(url):
         return None, e.__class__.__name__
     if r.status_code == 200 and _html_valido(r.text):
         return r.text, 200
-    return None, r.status_code
+    return None, ("200 sem lista de produtos" if r.status_code == 200 else r.status_code)
 
 
 def _rota_relay(modelo):
