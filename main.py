@@ -12,7 +12,7 @@ except Exception:
     cffi_requests = None
 
 # --- CONFIGURAÇÕES E CONSTANTES ---
-BASE_URL = "https://www.drogariasaopaulo.com.br"
+BASE_URL = "https://www.paguemenos.com.br"
 # API pública do catálogo VTEX (preço e estoque já vêm atualizados)
 URL_CATALOGO = BASE_URL + "/api/catalog_system/pub/products/search"
 # Plano B: busca inteligente da VTEX
@@ -100,7 +100,7 @@ def calcular_preco_unitario(nome, preco):
     return None, None
 
 
-# --- EXTRAÇÃO DE PRODUTOS DA DROGARIA SÃO PAULO (VTEX) ---
+# --- EXTRAÇÃO DE PRODUTOS DA PAGUE MENOS (VTEX) ---
 def _get_json(url, params):
     """GET que imita o Chrome (se curl_cffi estiver instalado). Retorna (json | None, erro)."""
     try:
@@ -109,14 +109,14 @@ def _get_json(url, params):
         else:
             r = requests.get(url, params=params, headers=HEADERS, timeout=20)
     except Exception as e:
-        return None, f"Falha de conexão com a Drogaria São Paulo: {e.__class__.__name__}"
+        return None, f"Falha de conexão com a Pague Menos: {e.__class__.__name__}"
     # a VTEX responde 206 (conteúdo parcial) quando se usa _from/_to; é normal
     if r.status_code not in (200, 206):
-        return None, f"A Drogaria São Paulo respondeu com status {r.status_code}."
+        return None, f"A Pague Menos respondeu com status {r.status_code}."
     try:
         return r.json(), None
     except ValueError:
-        return None, "A resposta da Drogaria São Paulo não é JSON."
+        return None, "A resposta da Pague Menos não é JSON."
 
 
 def _url_imagem(item):
@@ -217,7 +217,7 @@ def _buscar_inteligente(termo):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def buscar_drogaria(termo_usuario):
+def buscar_pague_menos(termo_usuario):
     """Retorna (produtos, erro, diagnostico)."""
     palavras_chave = remover_acentos(termo_usuario).split()
     if not palavras_chave:
@@ -295,7 +295,7 @@ def render_lista(produtos):
     st.markdown(f"""
         <div style="height:{FOOTER_HEIGHT}; display:flex; align-items:center; justify-content:center;
                     border-top:1px solid #333; margin-top:6px; color:gray; font-size:0.7rem;">
-            💊 Preços Drogaria São Paulo
+            💊 Preços Pague Menos
         </div>
     """, unsafe_allow_html=True)
 
@@ -357,7 +357,7 @@ render();
 
 
 # --- INTERFACE STREAMLIT ---
-st.set_page_config(page_title="Preços Drogaria São Paulo", page_icon="💊", layout="wide")
+st.set_page_config(page_title="Preços Pague Menos", page_icon="💊", layout="wide")
 
 st.markdown("""
     <style>
@@ -391,13 +391,13 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-st.markdown("<h6>💊 Preços Drogaria São Paulo</h6>", unsafe_allow_html=True)
+st.markdown("<h6>💊 Preços Pague Menos</h6>", unsafe_allow_html=True)
 termo = st.text_input("🔎 Digite o nome do produto:", "Dipirona").strip()
 ordem = "Menor preço unitário"
 
 if termo:
-    with st.spinner("🔍 Buscando na Drogaria São Paulo..."):
-        produtos, erro, diag = buscar_drogaria(termo)
+    with st.spinner("🔍 Buscando na Pague Menos..."):
+        produtos, erro, diag = buscar_pague_menos(termo)
 
     if ordem == "Menor preço total":
         produtos = sorted(produtos, key=lambda x: x["preco"])
