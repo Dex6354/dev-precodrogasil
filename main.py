@@ -93,18 +93,51 @@ def calcular_preco_unitario(nome, preco):
 
 
 # --- EXTRAÇÃO DE PRODUTOS DA DROGARIA CAMPEA (HTML renderizado no servidor) ---
+HEADERS_NAV = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+    "Referer": BASE_URL + "/",
+}
+PERFIS = ["chrome", "chrome_android", "edge", "safari", "safari_ios"]
+_ultimo_perfil = {"nome": None}
+
+
 def _get(url):
-    """GET imitando o Chrome (curl_cffi) quando disponível. Retorna (response, erro)."""
-    try:
-        if cffi_requests is not None:
-            r = cffi_requests.get(url, headers=HEADERS, timeout=20, impersonate="chrome", allow_redirects=True)
-        else:
-            r = requests.get(url, headers=HEADERS, timeout=20, allow_redirects=True)
-    except Exception as e:
-        return None, f"Falha de conexão com a Drogaria Campea: {e.__class__.__name__}"
-    if r.status_code != 200:
-        return None, f"A Drogaria Campea respondeu com status {r.status_code}."
-    return r, None
+    """GET que tenta várias 'identidades' de navegador (TLS + cabeçalhos coerentes). Retorna (response, erro)."""
+    status = None
+    if cffi_requests is not None:
+        perfis = ([_ultimo_perfil["nome"]] if _ultimo_perfil["nome"] else []) + \
+                 [p for p in PERFIS if p != _ultimo_perfil["nome"]]
+        for perfil in perfis:
+            try:
+                # sem User-Agent próprio: o curl_cffi envia o do perfil, coerente com o TLS
+                r = cffi_requests.get(url, headers=HEADERS_NAV, timeout=20, impersonate=perfil, allow_redirects=True)
+            except Exception as e:
+                status = e.__class__.__name__
+                continue
+            if r.status_code == 200:
+                _ultimo_perfil["nome"] = perfil
+                return r, None
+            status = r.status_code
+    else:
+        try:
+            r = requests.get(url, headers={**HEADERS_NAV, "User-Agent": HEADERS["User-Agent"]},
+                             timeout=20, allow_redirects=True)
+        except Exception as e:
+            return None, f"Falha de conexão com a Drogaria Campea: {e.__class__.__name__}"
+        if r.status_code == 200:
+            return r, None
+        status = r.status_code
+    dica = ""
+    if status == 403:
+        dica = (" O site (Cloudflare) está bloqueando o IP do servidor do app."
+                + ("" if cffi_requests else " Instale 'curl_cffi' no requirements.txt."))
+    return None, f"A Drogaria Campea respondeu com status {status}.{dica}"
 
 
 def _url_pagina(url_base, pagina):
